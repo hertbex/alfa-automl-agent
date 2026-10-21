@@ -1,0 +1,11 @@
+"""Role 4: Qwen communication, hypothesis planning and AutoResearch history."""
+from .client import APIError, LLMBudgetExceeded, LLMError, QwenClient, QwenConfig
+from .contracts import (ContractError, Decision, ExperimentResult, ExperimentRunner,
+                        ExperimentSpec, Hypothesis, ResearchLimits, TaskSpec, parse_decision)
+from .controller import ResearchController, ResearchSummary
+from .planner import QwenPlanner
+
+__all__ = ["APIError", "ContractError", "Decision", "ExperimentResult", "ExperimentRunner",
+           "ExperimentSpec", "Hypothesis", "LLMBudgetExceeded", "LLMError", "QwenClient",
+           "QwenConfig", "QwenPlanner", "ResearchController", "ResearchLimits",
+           "ResearchSummary", "TaskSpec", "parse_decision"]
