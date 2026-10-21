@@ -146,6 +146,85 @@ class PublishReceipt:
     output_path: str
 
 
+@dataclass(frozen=True)
+class CSVInspection:
+    rows: int
+    size_bytes: int
+    sha256: str
+
+
+def inspect_submission(schema: SubmissionSchema, path: Path) -> CSVInspection:
+    """Check a stable private copy without modifying the published file.
+
+    The receipt describes that snapshot, not a promise that another process will
+    never replace the original afterward. Run after stopping task writers.
+    """
+    try:
+        template = _template_bytes(schema.sample_path)
+        if hashlib.sha256(template).hexdigest() != schema.template_sha256:
+            raise SubmissionError("Trusted submission template changed during research")
+        with tempfile.TemporaryDirectory(prefix="submission-check-") as directory:
+            snapshot = Path(directory) / "snapshot.csv"
+            size = 0
+            digest = hashlib.sha256()
+            with _open_regular(Path(path)) as source, snapshot.open("wb") as target:
+                while True:
+                    chunk = source.read(64 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_CSV_BYTES:
+                        raise SubmissionError("Submission exceeds the CSV size limit")
+                    digest.update(chunk)
+                    target.write(chunk)
+            _validate_csv(schema, snapshot, template)
+            return CSVInspection(schema.expected_rows, size, digest.hexdigest())
+    except SubmissionError:
+        raise
+    except (OSError, UnicodeError, csv.Error, ValueError, TypeError, OverflowError):
+        raise SubmissionError("Cannot inspect the saved submission CSV") from None
+
+
+def _validate_csv(schema: SubmissionSchema, snapshot: Path, template: bytes):
+    template_reader = _reader(template)
+    if _header(template_reader) != schema.columns:
+        raise SubmissionError("Template header changed")
+    with snapshot.open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        if _header(reader) != schema.columns:
+            raise SubmissionError("Candidate columns or their order differ from the template")
+        id_positions = [schema.columns.index(k) for k in schema.id_columns]
+        rules = [(schema.columns.index(k), rule) for k, rule in schema.rules]
+        groups = [schema.columns.index(k) for k in schema.probability_sum_columns]
+        rows = 0
+        for expected in template_reader:
+            row = next(reader, None)
+            rows += 1
+            if row is None or len(row) != len(schema.columns):
+                raise SubmissionError(f"Candidate row {rows} is missing or malformed")
+            if any(row[i] != expected[i] for i in id_positions):
+                raise SubmissionError(f"Candidate ID/order mismatch at row {rows}")
+            numeric = {}
+            for index, rule in rules:
+                value = row[index]
+                if rule.kind == "label":
+                    if value not in rule.labels:
+                        raise SubmissionError(f"Unknown class label at row {rows}")
+                else:
+                    if not NUMBER.fullmatch(value):
+                        raise SubmissionError(f"Invalid numeric prediction at row {rows}")
+                    number = float(value)
+                    if not math.isfinite(number):
+                        raise SubmissionError(f"Non-finite numeric prediction at row {rows}")
+                    if rule.kind == "probability" and not 0 <= number <= 1:
+                        raise SubmissionError(f"Probability outside [0, 1] at row {rows}")
+                    numeric[index] = number
+            if groups and abs(math.fsum(numeric[i] for i in groups) - 1.0) > 1e-6:
+                raise SubmissionError(f"Class probabilities do not sum to 1 at row {rows}")
+        if next(reader, None) is not None or rows != schema.expected_rows:
+            raise SubmissionError("Candidate has an incorrect number of rows")
+
+
 class SubmissionPublisher:
     """Use as ResearchController.on_accept; runner supplies artifacts['submission'].
 
@@ -168,44 +247,7 @@ class SubmissionPublisher:
             raise SubmissionError("Output must not overwrite the submission template")
 
     def _validate_snapshot(self, snapshot: Path, template: bytes):
-        schema = self.schema
-        template_reader = _reader(template)
-        if _header(template_reader) != schema.columns:
-            raise SubmissionError("Template header changed")
-        with snapshot.open("r", encoding="utf-8-sig", newline="") as stream:
-            reader = csv.reader(stream, strict=True)
-            if _header(reader) != schema.columns:
-                raise SubmissionError("Candidate columns or their order differ from the template")
-            id_positions = [schema.columns.index(k) for k in schema.id_columns]
-            rules = [(schema.columns.index(k), rule) for k, rule in schema.rules]
-            groups = [schema.columns.index(k) for k in schema.probability_sum_columns]
-            rows = 0
-            for expected in template_reader:
-                row = next(reader, None)
-                rows += 1
-                if row is None or len(row) != len(schema.columns):
-                    raise SubmissionError(f"Candidate row {rows} is missing or malformed")
-                if any(row[i] != expected[i] for i in id_positions):
-                    raise SubmissionError(f"Candidate ID/order mismatch at row {rows}")
-                numeric = {}
-                for index, rule in rules:
-                    value = row[index]
-                    if rule.kind == "label":
-                        if value not in rule.labels:
-                            raise SubmissionError(f"Unknown class label at row {rows}")
-                    else:
-                        if not NUMBER.fullmatch(value):
-                            raise SubmissionError(f"Invalid numeric prediction at row {rows}")
-                        number = float(value)
-                        if not math.isfinite(number):
-                            raise SubmissionError(f"Non-finite numeric prediction at row {rows}")
-                        if rule.kind == "probability" and not 0 <= number <= 1:
-                            raise SubmissionError(f"Probability outside [0, 1] at row {rows}")
-                        numeric[index] = number
-                if groups and abs(math.fsum(numeric[i] for i in groups) - 1.0) > 1e-6:
-                    raise SubmissionError(f"Class probabilities do not sum to 1 at row {rows}")
-            if next(reader, None) is not None or rows != schema.expected_rows:
-                raise SubmissionError("Candidate has an incorrect number of rows")
+        _validate_csv(self.schema, snapshot, template)
 
     def __call__(self, spec: ExperimentSpec, result: ExperimentResult) -> PublishReceipt:
         temporary = None

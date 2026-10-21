@@ -218,7 +218,7 @@ def read_run(directory: Path) -> dict:
         "metric": task["metric"], "direction": task["direction"],
         "validation_id": _text(task.get("validation_id"), 200),
         "description": _text(task.get("description")),
-        "demo": identity[1] == "offline-demo", "finished": stopped,
+        "finished": stopped,
         "stop_reason": stop_reason, "warnings": warnings,
         "experiments": list(rows.values()), "timeline": timeline})
 
@@ -270,7 +270,6 @@ HTML = r'''<!doctype html>
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,sans-serif}main{max-width:1250px;margin:auto;padding:40px 28px}header{display:flex;justify-content:space-between;gap:20px;align-items:center}.eyebrow{letter-spacing:.16em;color:var(--green);font-size:11px;font-weight:700}h1{font-size:36px;letter-spacing:-.035em;margin:8px 0}h2{font-size:18px;margin:0 0 14px}p{margin:8px 0}.muted,small{color:var(--muted)}.tag{border:1px solid var(--line);padding:5px 10px;border-radius:20px;font-size:12px;white-space:nowrap}.notice{border-left:3px solid var(--blue);background:#14233a;padding:12px 16px;margin:22px 0}.warn{border-color:#efc375;background:#2b251b;color:#ffdfa5}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:26px 0}.card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px}.value{font-size:30px;font-weight:650;letter-spacing:-.03em;overflow-wrap:anywhere}.green{color:var(--green)}.panel{margin-top:18px}.controls{display:flex;gap:14px;align-items:center;flex-wrap:wrap}button,input,select{font:inherit}button,select,input[type=search]{color:var(--ink);background:#1c293b;border:1px solid #3b4c65;border-radius:8px;padding:9px 12px}button{cursor:pointer}button:hover{border-color:var(--green)}input[type=range]{accent-color:var(--green);flex:1;min-width:140px}input[type=search]{min-width:240px;flex:1}svg{width:100%;height:auto;display:block}svg text{font-size:12px;fill:var(--muted)}.chart{margin-top:16px}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;min-width:700px}td,th{padding:12px 10px;text-align:left;border-bottom:1px solid var(--line);font-size:13px}th{color:var(--muted);font-weight:500}tbody tr:hover{background:#1b2a3f}td button{padding:4px 8px;font-size:12px}.accepted{color:var(--green)}.failed,.invalid,.timeout,.publish_failed{color:var(--red)}.details-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0c1420;padding:14px;border-radius:8px;font:12px/1.65 ui-monospace,monospace;max-height:330px;overflow:auto}.timeline{max-height:280px;overflow:auto}.event{padding:8px 0;border-bottom:1px solid var(--line);font-size:13px;display:flex;gap:16px}.event code{color:var(--blue)}footer{font-size:12px;color:var(--muted);margin:30px 0} [hidden]{display:none!important}:focus-visible{outline:2px solid var(--green);outline-offset:4px}@media(max-width:740px){main{padding:25px 16px}.stats{grid-template-columns:1fr 1fr}.details-grid{grid-template-columns:1fr}header{align-items:flex-start}h1{font-size:28px}}
 </style></head><body><main>
 <header><div><div class="eyebrow">AUTORESEARCH / EXPERIMENT LAB</div><h1>Каждая гипотеза — с доказательством</h1><p class="muted" id="task"></p></div><span class="tag" id="state"></span></header>
-<div id="demo" class="notice" hidden>Демонстрация: ответы Qwen и метрики имитированы. Это пример работы цикла, а не результат обучения.</div>
 <div id="warnings" class="notice warn" hidden></div>
 <section class="stats" aria-label="Итоги выбранного шага">
 <div class="card"><small id="metric-label">Лучшая метрика</small><div class="value green" id="best">—</div><small id="best-id"></small></div>
@@ -293,7 +292,7 @@ const fmt=n=>typeof n==='number'&&Number.isFinite(n)?new Intl.NumberFormat('ru-R
 const cell=(tag,text,cls)=>{const e=document.createElement(tag);e.textContent=text;if(cls)e.className=cls;return e;};
 const pretty=x=>JSON.stringify(x,null,2);let timer=null,selected=null;
 $('task').textContent=run.task_id+' · '+run.metric+' · '+(run.direction==='minimize'?'меньше — лучше':'больше — лучше');
-$('state').textContent=run.finished?'Завершённый запуск':'Незавершённый запуск';$('demo').hidden=!run.demo;
+$('state').textContent=run.finished?'Завершённый запуск':'Незавершённый запуск';
 $('warnings').hidden=!run.warnings.length;$('warnings').textContent=run.warnings.join('\n');$('warnings').style.whiteSpace='pre-line';
 $('metric-label').textContent='Лучшая '+run.metric;$('step').max=run.timeline.length-1;$('step').value=run.timeline.length-1;
 $('footer').textContent='Снимок одного запуска '+run.run_id+'. Фиксированное разбиение: '+run.validation_id+'. Файл работает без сети. Для обновления создайте снимок заново.';
