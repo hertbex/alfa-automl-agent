@@ -6,12 +6,11 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from qwen_research import (ExperimentResult, ExperimentSpec, Hypothesis, QwenClient,
     QwenConfig, QwenPlanner, ResearchController, ResearchLimits, TaskSpec)
 from qwen_research.submission import PredictionRule, SubmissionError, SubmissionPublisher, SubmissionSchema
-from examples.role4_demo import DemoTransport
 
 
 class SubmissionTests(unittest.TestCase):
@@ -204,8 +203,17 @@ class SubmissionTests(unittest.TestCase):
                 return ExperimentResult(spec.experiment_id, "succeeded", task.metric,
                     task.validation_id, score=12. if spec.experiment_id == "e000" else 1.,
                     artifacts={"submission": str(candidate)})
-        client = QwenClient(QwenConfig("placeholder", "https://unused.invalid/v1", "Qwen3.8-27B"),
-                            transport=DemoTransport())
+        # Unit-test fixture only; no runnable demo or production fallback.
+        replies = []
+        for depth in (4, 8):
+            replies.append({"choices": [{"message": {"content": json.dumps({
+                "action": "experiment", "title": "test", "observation": "test",
+                "hypothesis": "test", "algorithm": "catboost", "parameters": {"depth": depth},
+                "expected_effect": "test", "feature_code": None})}, "finish_reason": "stop"}]})
+        replies.append({"choices": [{"message": {"content": '{"action":"stop","reason":"test finished"}'},
+                                     "finish_reason": "stop"}]})
+        client = QwenClient(QwenConfig("test-only-key", "https://unit-test.invalid/v1", "Qwen3.8-27B"),
+                            transport=Mock(side_effect=replies))
         summary = ResearchController(QwenPlanner(client), Runner(), run_directory=self.root / "runs",
             on_accept=publisher, limits=ResearchLimits(total_seconds=60, reserve_seconds=10)).run(self.task)
         self.assertEqual(summary.best_result.experiment_id, "e000")
