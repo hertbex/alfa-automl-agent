@@ -3,6 +3,7 @@
 Просмотрщик экспериментов: [DASHBOARD.md](DASHBOARD.md).
 Общий отчёт рабочих сессий: [REPORT.md](REPORT.md).
 Готовая проверка и атомарная запись предсказаний: [SUBMISSION.md](SUBMISSION.md).
+Проверка сохранённого результата перед сдачей/после сбоя: [PREFLIGHT.md](PREFLIGHT.md).
 
 Готовый независимый модуль для команды `alfa-automl-agent`. Он общается с разрешённым
 Qwen API, формирует и проверяет гипотезы, вызывает внешний модуль экспериментов,
@@ -31,18 +32,18 @@ Qwen API, формирует и проверяет гипотезы, вызыв�
 9. В каталоге запуска остаются `events.jsonl`, `champion.json`, `summary.json`
    и читаемый `report.md`. Каждый запуск изолирован; перенос состояния между задачами отсутствует.
 
-## Запуск без API и без датасетов
+## Настоящий запуск
 
-Из корня проекта:
+Команды подключения и входной формат: [API.md](API.md).
+До настройки выданного API ответы Qwen не генерируются и эксперименты не считаются выполненными.
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 -m examples.role4_demo
+python3 -m qwen_research.live check-config
+python3 -m qwen_research.live check-api
 ```
 
-Демо использует заранее заданные ответы и **имитированные метрики**. Оно показывает
-работу цикла, принятие/отклонение гипотез и журнал. Это не доказательство качества
-Qwen или ML-моделей на public/private-задачах. Реальные данные никуда не отправляются.
+`check-config` проверяет только настройки. `check-api` делает один настоящий запрос.
+Юнит-тесты находятся отдельно в `tests/`: их фикстуры не являются результатами API или обучения.
 
 ## Подключение реального Qwen
 
@@ -91,7 +92,7 @@ task = TaskSpec(
     metric="RMSE", direction="minimize", validation_id="split-hash-or-fixed-id",
     allowed_algorithms=("catboost", "lightgbm"),
     description="Краткое условие текущей задачи",
-    feature_summary={"rows": 50000, "missing_fraction": 0.1},
+    feature_summary=feature_summary_from_current_data,
     constraints={"max_threads": 8, "feature_code_supported": True},
 )
 ```
@@ -190,7 +191,7 @@ AST-проверка кода — только ранняя диагностик
 
 ## Проверка перед интеграцией
 
-- Запустить offline-тесты и demo.
+- Запустить юнит-тесты кода; затем отдельно проверить настоящий API.
 - Подключить реальный TeamRunner и publish_predictions.
 - Проверить доступ к Qwen одним smoke-запросом.
 - Прогнать обе public-задачи в точном образе платформы Python 3.12, 8 CPU / 32 GB.
