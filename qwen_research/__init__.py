@@ -4,8 +4,11 @@ from .contracts import (ContractError, Decision, ExperimentResult, ExperimentRun
                         ExperimentSpec, Hypothesis, ResearchLimits, TaskSpec, parse_decision)
 from .controller import ResearchController, ResearchSummary
 from .planner import QwenPlanner
+from .submission import (PredictionRule, PublishReceipt, SubmissionError,
+                         SubmissionPublisher, SubmissionSchema)
 
 __all__ = ["APIError", "ContractError", "Decision", "ExperimentResult", "ExperimentRunner",
            "ExperimentSpec", "Hypothesis", "LLMBudgetExceeded", "LLMError", "QwenClient",
            "QwenConfig", "QwenPlanner", "ResearchController", "ResearchLimits",
-           "ResearchSummary", "TaskSpec", "parse_decision"]
+           "ResearchSummary", "TaskSpec", "parse_decision", "PredictionRule",
+           "PublishReceipt", "SubmissionError", "SubmissionPublisher", "SubmissionSchema"]
