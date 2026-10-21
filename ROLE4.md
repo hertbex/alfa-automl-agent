@@ -2,6 +2,7 @@
 
 Просмотрщик экспериментов: [DASHBOARD.md](DASHBOARD.md).
 Общий отчёт рабочих сессий: [REPORT.md](REPORT.md).
+Готовая проверка и атомарная запись предсказаний: [SUBMISSION.md](SUBMISSION.md).
 
 Готовый независимый модуль для команды `alfa-automl-agent`. Он общается с разрешённым
 Qwen API, формирует и проверяет гипотезы, вызывает внешний модуль экспериментов,
@@ -150,7 +151,7 @@ from qwen_research import QwenPlanner, ResearchController, ResearchLimits
 
 # task: TaskSpec от участника 1
 # runner: ваш реальный исполнитель с тренером участника 2
-# publish_predictions: ваша атомарная публикация готового файла предсказаний
+# publish_predictions: SubmissionPublisher из SUBMISSION.md или ваш совместимый callback
 controller = ResearchController(
     QwenPlanner.from_env(), runner,
     run_directory=Path(".runs/current-task"),
@@ -163,6 +164,9 @@ summary = controller.run(task)
 `publish_predictions(spec, result)` проверяет и атомарно публикует уже готовые
 test-предсказания из `result.artifacts`; сам callback не должен запускать обучение.
 Без callback сохраняется только информация о лидере, **submission не создаётся**.
+Готовый `SubmissionPublisher` проверяет CSV по доверенному sample_submission,
+сохраняет порядок ID и заменяет итоговый файл только после проверки отдельной копии.
+Подключение, метки классов и вероятности описаны в `SUBMISSION.md`.
 
 В `total_seconds` передавать реально оставшееся время от старта платформы,
 учитывая уже потраченное на чтение данных. Резерв менять по замерам финального
