@@ -99,7 +99,7 @@ def main(argv=None):
                     if args.task_type in ALGORITHM_FAMILIES[name]["task_types"])
     task = TaskSpec(args.data.resolve().name + "-" + args.task_type, args.task_type, args.target,
         metric, direction, config["validation_id"], allowed,
-        description=args.task_description.read_text() if args.task_description else
+        description=args.task_description.read_text(encoding="utf-8") if args.task_description else
             "Train a model from scratch on this task. Choose the algorithm family and its full "
             "parameter configuration grounded in measured diagnostics; different families are "
             "compared on the same fixed development split. All scores are real training results. "

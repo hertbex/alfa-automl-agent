@@ -20,7 +20,7 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
     if not 1 <= threads <= 8:
         raise DataError("Use 1..8 threads")
     directory = Path(model_directory).resolve()
-    metadata = json.loads((directory / "model-metadata.json").read_text())
+    metadata = json.loads((directory / "model-metadata.json").read_text(encoding="utf-8"))
     target = target or metadata.get("target")
     task_type = task_type or metadata.get("task_type")
     if not target or task_type not in ("regression", "classification"):
@@ -131,15 +131,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.run:
-            config = json.loads((args.run / "data-config.json").read_text())
+            config = json.loads((args.run / "data-config.json").read_text(encoding="utf-8"))
             final = args.run / "result.json"
             if final.exists():
-                best = json.loads(final.read_text())["research"]["best_result"]
+                best = json.loads(final.read_text(encoding="utf-8"))["research"]["best_result"]
             else:
                 champions = list((args.run / "journals").rglob("champion.json"))
                 if not champions:
                     raise DataError("This run has no saved champion yet")
-                best = json.loads(champions[0].read_text())["result"]
+                best = json.loads(champions[0].read_text(encoding="utf-8"))["result"]
             if not best:
                 raise DataError("This run has no successful model")
             args.model_directory = Path(best["artifacts"]["model"]).parent

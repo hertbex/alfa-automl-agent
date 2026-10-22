@@ -282,7 +282,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
     started = time.monotonic()
     try:
         import numpy as np
-        config = json.loads(Path(config_path).read_text())
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
         kind = config["task_type"]
         parameters = validated_algorithm_parameters(algorithm, parameters, kind)
         effective_parameters = dict(parameters)
@@ -574,7 +574,7 @@ class TabularRunner:
         self.baseline_from = Path(baseline_from).resolve() if baseline_from else None
         self.seen_effective = set()
         self.champion_score = None
-        self.baseline_parameters = json.loads(Path(self.config_path).read_text()).get("baseline_parameters", dict(DEFAULT_PARAMETERS))
+        self.baseline_parameters = json.loads(Path(self.config_path).read_text(encoding="utf-8")).get("baseline_parameters", dict(DEFAULT_PARAMETERS))
         # Only families whose library actually imports here can be executed.
         self.algorithms = set(available_algorithms())
 
@@ -584,9 +584,9 @@ class TabularRunner:
             raise DataError('Baseline cache cannot override an adaptive baseline')
         started = time.monotonic()
         source = self.baseline_from
-        cached = json.loads((source / "worker-result.json").read_text())
-        metadata = json.loads((source / "model-metadata.json").read_text())
-        config = json.loads(Path(self.config_path).read_text())
+        cached = json.loads((source / "worker-result.json").read_text(encoding="utf-8"))
+        metadata = json.loads((source / "model-metadata.json").read_text(encoding="utf-8"))
+        config = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
         if (metadata.get("validation_id") != task.validation_id or cached.get("status") != "succeeded"
                 or metadata.get("task_type") != task.task_type or metadata.get("target") != task.target
                 or cached.get("diagnostics", {}).get("source") != "real_catboost_training"
@@ -659,7 +659,7 @@ class TabularRunner:
             recorded = None
             if path.exists():
                 try:
-                    recorded = json.loads(path.read_text())
+                    recorded = json.loads(path.read_text(encoding="utf-8"))
                 except ValueError:
                     recorded = None
             if recorded and recorded.get("status") == "succeeded":
@@ -679,7 +679,7 @@ class TabularRunner:
                     "error": f"Training process exited with code {process.exitcode}", "diagnostics": resources, "artifacts": {}}
             atomic_json(path, result)
             return result
-        result = json.loads(path.read_text())
+        result = json.loads(path.read_text(encoding="utf-8"))
         result["diagnostics"].update(resources)
         atomic_json(path, result)
         return result
@@ -710,7 +710,7 @@ class TabularRunner:
             artifacts=result["artifacts"], error=result.get("error", ""))
 
     def audit(self, spec, best_result, *, timeout_s):
-        metadata = json.loads(Path(best_result.artifacts["metadata"]).read_text())
+        metadata = json.loads(Path(best_result.artifacts["metadata"]).read_text(encoding="utf-8"))
         algorithm = metadata.get("algorithm", CATBOOST_ALGORITHM)
         if algorithm == CATBOOST_ALGORITHM or "audit_parameters" not in metadata:
             # Legacy/primary path: the recorded best iteration count fixes the refit.
