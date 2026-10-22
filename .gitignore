@@ -10,3 +10,7 @@ preflight-report/
 *.parquet
 *.pkl
 *.joblib
+
+.venv/
+.secrets/
+*.cbm

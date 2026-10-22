@@ -1,0 +1,133 @@
+# Локальное обучение и проверка
+
+Команды ниже выполняются из корня рабочего каталога, где лежит `run_local.py`.
+На машине автора среда `.venv` уже создана. Для нового клона выполните установку
+из README.md; локальные work/data и прошлые модели автоматически не появляются. В `work/data/regression/` и `work/data/classification/`
+скачаны настоящие открытые датасеты по ссылкам из PDF кейса. Источники и SHA256
+записаны в `work/official/data-provenance.json`. Датасеты не включаются в исходники.
+
+## Обучение с настоящим Qwen
+
+```bash
+.venv/bin/python run_local.py --data work/data/regression --target site_eui \
+  --task-type regression --seconds 1800 --max-experiments 10 --threads 8 \
+  --output work/real-runs
+
+.venv/bin/python run_local.py --data work/data/classification --target attack_cat \
+  --task-type classification --seconds 1800 --max-experiments 6 --threads 8 \
+  --output work/real-runs
+```
+
+Запускайте последовательно, чтобы задачи не делили процессор. `--seconds` — общий
+бюджет с резервом на завершающую проверку, максимум 10800 секунд.
+Для классификации резерв составляет 30% (до 900 с), для регрессии — 15%
+(до 180 с); классификационный audit оказался заметно дороже. Одно обучение
+ограничено 900 секундами и оставшимся бюджетом. Не все дорогие конфигурации успеют.
+
+`run_local.py` читает локальный приватный `.secrets/automl-api.json`, если он есть;
+уже заданные переменные окружения имеют приоритет. Этот файл находится вне папки
+исходников. Переносимый вход без приватного загрузчика:
+
+```bash
+export PYTHONPATH="$PWD:$PWD/outputs/alfa-automl-agent-role4"
+.venv/bin/python -m qwen_research.train --data work/data/regression \
+  --target site_eui --task-type regression --seconds 1800 --max-experiments 10
+```
+
+В таком запуске задайте `OPENAI_API_KEY`, `OPENAI_BASE_URL`; `OPENAI_MODEL`
+необязателен, по умолчанию `qwen/qwen3.8-27b`. Ключ не пишите в код или Git.
+Новая среда: `python3 -m venv .venv`, затем установка
+`requirements.local.txt` из корня клона (или
+`outputs/alfa-automl-agent-role4/requirements.local.txt` в исходном workspace) до запуска. В коде обучения
+нет pip, загрузки весов или сторонних сетевых вызовов.
+
+## Что происходит
+
+1. Проверяются train/test/sample, целевая колонка, ID и порядок строк.
+2. Данные делятся на fit, development validation и отдельный audit holdout.
+   Полностью одинаковые строки признаков остаются в одной части.
+   Для временных/групповых задач явно задайте `--time-column` / `--group-column`;
+   автоматическая защита от одинаковых строк не заменяет знание структуры задачи.
+3. Обучается исходный CatBoost. Затем Qwen получает сводку данных и реальные
+   метрики; предлагает полную конфигурацию из разрешённых параметров.
+4. Каждая конфигурация обучается заново; метрика вычисляется на одном и том же
+   development split. Полное переобучение для прогнозов выполняется только при
+   улучшении: проигравшие варианты возвращают настоящую метрику без лишнего refit. Повторы эффективных настроек отклоняются. Генерируемый
+   Python-код не выполняется.
+5. Каждый улучшивший результат CatBoost переобучается на полном train и сохраняется
+   вместе с прогнозами. Audit-оценки до завершения выбора настроек не вычисляются
+   и Qwen не передаются. В конце отдельная модель обучается только на development
+   и один раз оценивается на audit, без early stopping по audit.
+
+Папка запуска печатается как `REAL RUN ...`:
+
+- `result.json` — итог, лучший эксперимент, audit и использование API.
+- `submission.csv` — реальные прогнозы лучшей модели; название внутреннее,
+  загрузка на платформу не выполняется.
+- `experiments/<id>/model.cbm`, `model-metadata.json` — обученная модель и обработка.
+- `experiments/<id>/progress.json` — текущая стадия, `worker-result.json` — оценка.
+- `journals/` — гипотезы Qwen, ошибки, метрики, принятые/отклонённые эксперименты.
+
+Регрессия использует RMSE, классификация — Macro F1 по меткам. Пока не реализованы
+произвольная метрика из task.md, вероятностные ответы, автоматический выбор цели,
+стекинг, изображения/аудио/текстовые нейросети. Это рабочий табличный тренер.
+
+## Получить прогнозы сохранённой модели
+
+Самый короткий вариант из рабочего корня — автоматически взять сохранённого лидера:
+
+```bash
+.venv/bin/python run_local.py predict --run work/real-runs/regression-804c9aea2f44 \
+  --output work/real-runs/regression-predictions.csv
+.venv/bin/python run_local.py predict --run work/real-runs/classification-cd1af3ac0fb2 \
+  --output work/real-runs/classification-predictions.csv
+```
+
+Для нового test/sample добавьте `--test` и `--sample`. Команда работает и во время
+продолжающегося исследования, если первая модель уже сохранена.
+
+
+Возьмите путь `research.best_result.artifacts.model` из `result.json` и его папку:
+
+```bash
+export PYTHONPATH="$PWD:$PWD/outputs/alfa-automl-agent-role4"
+.venv/bin/python -m qwen_research.predict \
+  --model-directory work/real-runs/regression-804c9aea2f44/experiments/e008-52cd71ab \
+  --test work/data/regression/test.csv \
+  --sample work/data/regression/sample_submission.csv \
+  --output work/real-runs/predictions.csv
+```
+
+Нет обучения и обращений к Qwen. Проверяются признаки, ID, метки/конечность чисел,
+потом CSV заменяется атомарно. Для старых моделей без полей target/task_type в
+метаданных явно передайте `--target` и `--task-type`.
+
+`--baseline-from` — необязательный локальный кэш исходного эксперимента.
+Принимается только реальное обучение с совпадающими хешами train/test/template,
+разбиением и полными исходными параметрами. Старые артефакты без этих доказательств
+отклоняются. По умолчанию кэш не используется, между разными задачами не переносится.
+
+## Лимиты и наблюдаемость
+
+До 8 потоков CatBoost; контроль времени выполняет родительский процесс.
+RSS контролируется через psutil, если ОС разрешает чтение памяти процесса.
+Это дополнительная проверка, не замена контейнерному ограничению 32 ГБ на платформе.
+При ошибке/лимите эксперимента предыдущая модель сохраняется; ошибка дневного
+бюджета API останавливает запросы. В usage.cost валюта прокси не указана — код
+не называет её рублями и не считает из неё оставшиеся 600 рублей.
+
+## Посмотреть состояние запуска
+
+```bash
+.venv/bin/python run_local.py status --run work/real-runs/regression-804c9aea2f44
+```
+
+Альтернативный модульный вход:
+
+```bash
+export PYTHONPATH="$PWD:$PWD/outputs/alfa-automl-agent-role4"
+.venv/bin/python -m qwen_research.status --run work/real-runs/regression-804c9aea2f44
+```
+
+Читает только реальные файлы, не расходует API. Если result.json ещё нет, статус
+`unfinished_or_interrupted`: журнал сам по себе не доказывает, что процесс жив.

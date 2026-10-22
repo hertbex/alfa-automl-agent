@@ -1,29 +1,44 @@
-# alfa-automl-agent · модуль Qwen
+# alfa-automl-agent · Qwen + CatBoost
 
-Подключение предоставленного Qwen3.8-27B API, гипотезы и управление экспериментами.
-Настоящий API ещё не проверен: ожидаются адрес, ключ и ID модели от организаторов.
-Демонстрационных ответов, прогнозов и метрик в командах запуска нет.
+Локальный цикл уже работает: настоящий Qwen3.8-27B предлагает гипотезы,
+CatBoost обучается с нуля, реальные метрики возвращаются модели, лучшие прогнозы
+и обученная модель сохраняются. Подставных ответов и метрик в запуске нет.
 
-Начать с **[API.md](API.md)**:
+**Начать с [LOCAL_RUN.md](LOCAL_RUN.md)** — запуск обучения и сохранённой модели.
+[API.md](API.md) — подключение предоставленного прокси.
+
+Проверено на настоящих открытых данных из кейса: регрессия и классификация.
+Результаты и границы проверки: [VALIDATION.md](VALIDATION.md).
+Упаковка и отправка решения сейчас не выполняются по просьбе пользователя.
+
+- [ROLE4.md](ROLE4.md) — контракты для интеграции с командой.
+- [DASHBOARD.md](DASHBOARD.md) — просмотр журнала фактического запуска.
+- [REPORT.md](REPORT.md) — история сессий.
+- [SUBMISSION.md](SUBMISSION.md), [PREFLIGHT.md](PREFLIGHT.md) — ранее созданные проверки CSV.
+
+Изолированные фикстуры находятся только в tests/. Их успех не считается
+подтверждением API или качества обучения.
+
+## Начать работу после клонирования GitHub
 
 ```bash
-python3 -m qwen_research.live check-config
-python3 -m qwen_research.live check-api
+git clone https://github.com/n1kktar/alfa-automl-agent.git
+cd alfa-automl-agent
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.local.txt
 ```
 
-Первая команда только проверяет настройки; вторая делает настоящий запрос.
-Без доступа программа выдаёт ошибку. Ключ передаётся через окружение.
+Задайте OPENAI_API_KEY и OPENAI_BASE_URL в своём окружении по [API.md](API.md).
+Ключа в репозитории нет. Скачайте официальные train/test/sample по
+[DATA_SOURCES.md](DATA_SOURCES.md) в work/data/regression или work/data/classification.
 
-Полный ML-агент ещё требует командных trainer/evaluator/executor: API сам по себе
-не обучает табличную модель. Команда `live plan` получает гипотезу и явно сообщает,
-что эксперименты не выполнялись.
+```bash
+python run_local.py train --data work/data/regression --target site_eui \
+  --task-type regression --seconds 1800 --max-experiments 10 --threads 8
+```
 
-- [ROLE4.md](ROLE4.md) — контракты и интеграция частей команды.
-- [SUBMISSION.md](SUBMISSION.md) — проверка и сохранение CSV настоящего тренера.
-- [PREFLIGHT.md](PREFLIGHT.md) — независимая проверка перед сдачей.
-- [DASHBOARD.md](DASHBOARD.md) — просмотр журнала фактического запуска.
-- [VALIDATION.md](VALIDATION.md) — что проверено и что не проверено.
-- [REPORT.md](REPORT.md) — история сессий; прошлые демонстрации удалены.
-
-Юнит-тесты в `tests/` используют изолированные фикстуры для проверки кода.
-Это не результат настоящего Qwen/ML. Интеграционный тест API включается отдельно.
+В GitHub qwen_research, tests и requirements.local.txt лежат в корне репозитория.
+Локальные пути предыдущей машины в историческом отчёте не требуется создавать.
+Обученные бинарные модели и исходные CSV остаются локальными артефактами;
+каждый участник может воспроизвести обучение. Сдача на платформу отдельно.
