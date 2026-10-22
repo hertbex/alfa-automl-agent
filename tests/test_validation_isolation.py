@@ -204,5 +204,87 @@ class LeakageTests(unittest.TestCase):
             self.assertEqual(test_rows, sample_rows)
 
 
+class DirectiveGuardTests(unittest.TestCase):
+    """Agents may propose algorithms and parameters; folds and the metric are fixed."""
+
+    def test_decision_cannot_override_metric_folds_or_split(self):
+        import json
+        from qwen_research.contracts import TaskSpec
+        from qwen_research.contracts import parse_decision
+        task_spec = TaskSpec("t", "regression", "target", "RMSE", "minimize",
+                             "fixed-split", ("catboost",))
+        base = {"action": "experiment", "title": "t", "observation": "o", "hypothesis": "h",
+                "algorithm": "catboost", "parameters": {}, "expected_effect": "e",
+                "feature_code": None}
+        for override in ({"metric": "MAE"}, {"direction": "maximize"},
+                         {"validation_id": "own-split"}, {"folds": [[0, 1], [2, 3]]},
+                         {"seed": 7}, {"train_indices": [0, 1]}):
+            payload = dict(base, **override)
+            with self.subTest(override=override):
+                with self.assertRaises(Exception):
+                    parse_decision(json.dumps(payload), task_spec)
+
+    def test_algorithm_parameters_cannot_affect_folds_or_metric(self):
+        from qwen_research.algorithms import validate_parameters as validate_family_parameters
+        from qwen_research.tabular import DataError, validated_parameters
+        for raw in ({"metric": "MAE"}, {"seed": 7}, {"train_indices": [1, 2]},
+                    {"valid_indices": [3]}, {"folds": [[0], [1]]},
+                    {"iterations": 100, "depth": 4, "learning_rate": 0.1,
+                     "l2_leaf_reg": 3.0, "validation_id": "custom"}):
+            with self.subTest(raw=raw):
+                with self.assertRaises((DataError, Exception)):
+                    validated_parameters(raw, "regression", require_full=True)
+        with self.assertRaises(Exception):
+            validate_family_parameters("lightgbm",
+                {"n_estimators": 50, "num_leaves": 15, "learning_rate": 0.1,
+                 "min_child_samples": 5, "metric": "RMSE"}, "regression", require_full=True)
+
+    def test_result_with_changed_metric_or_split_is_rejected(self):
+        from qwen_research.contracts import (ContractError, ExperimentResult, ExperimentSpec,
+                                             Hypothesis, TaskSpec)
+        task_spec = TaskSpec("t", "regression", "target", "RMSE", "minimize",
+                             "fixed-split", ("catboost",))
+        spec = ExperimentSpec("e001", Hypothesis("t", "o", "h", "catboost", {}, "e"))
+        result = ExperimentResult("e001", "succeeded", "RMSE", "fixed-split", score=1.0)
+        result.validate(task_spec, spec)
+        for changed in ({"metric": "MAE"}, {"validation_id": "easier"}):
+            with self.subTest(changed=changed):
+                with self.assertRaises(ContractError):
+                    type(result)(**{**{f: getattr(result, f) for f in
+                        ("experiment_id", "status", "metric", "validation_id", "score")},
+                        **changed}).validate(task_spec, spec)
+
+    def test_platform_budget_targets_minute_165_of_180(self):
+        import inspect
+        from qwen_research.platform_entry import main as platform_main
+        from qwen_research.train import platform_reserve
+        self.assertEqual(platform_reserve(10800), 900.0)
+        # With the platform default the research deadline stays at/before minute 165.
+        self.assertLessEqual(10725 - platform_reserve(10725), 165 * 60)
+        self.assertEqual(platform_reserve(1440), 120.0)
+        self.assertEqual(inspect.signature(platform_main).parameters["default_seconds"].default,
+                         10740)
+
+
+class ConfigImmutabilityTests(unittest.TestCase):
+    def test_runner_run_does_not_rewrite_the_fixed_split_config(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frames(root, classification=True)
+            config = prepared(root, "classification")
+            config_path = root / "config.json"
+            before = hashlib.sha256(config_path.read_bytes()).hexdigest()
+            runner = TabularRunner(config_path, root / "experiments", threads=2)
+            from types import SimpleNamespace
+            task = SimpleNamespace(task_type="classification",
+                                   validation_id=config["validation_id"], metric="Macro F1")
+            spec = SimpleNamespace(experiment_id="e000", proposal=SimpleNamespace(
+                algorithm="baseline", parameters={}, feature_code=None))
+            result = runner.run(task, spec, timeout_s=180)
+            self.assertEqual(result.status, "succeeded", result.error)
+            self.assertEqual(hashlib.sha256(config_path.read_bytes()).hexdigest(), before)
+
+
 if __name__ == "__main__":
     unittest.main()

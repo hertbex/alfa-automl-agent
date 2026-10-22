@@ -24,6 +24,16 @@ from .tabular import DEFAULT_PARAMETERS, DataError, TabularRunner, load_frames, 
 from .blending import blend_published_experiments
 
 
+def platform_reserve(seconds):
+    """Research reserve for platform (no-audit) runs.
+
+    Keeps the documented budget: with the 180-minute task limit the research
+    deadline lands near minute 165, and the reserve covers final blending and
+    the validated submission save.
+    """
+    return min(900., max(120., seconds / 12.))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
@@ -61,8 +71,11 @@ def main(argv=None):
     # Missing provider configuration fails explicitly before any model research.
     QwenConfig.from_env()
     # Multiclass audit fitting is substantially slower than numeric regression.
-    reserve = 30. if args.skip_audit else (min(900., max(60., args.seconds * .30)) if args.task_type == "classification"
-               else min(180., max(45., args.seconds * .15)))
+    if args.skip_audit:
+        reserve = platform_reserve(args.seconds)
+    else:
+        reserve = min(900., max(60., args.seconds * .30)) if args.task_type == "classification" \
+            else min(180., max(45., args.seconds * .15))
     started = time.monotonic()
     run = args.output.resolve() / (args.task_type + "-" + uuid.uuid4().hex[:12])
     run.mkdir(parents=True)
@@ -121,6 +134,17 @@ def main(argv=None):
     limits = ResearchLimits(total_seconds=remaining, reserve_seconds=reserve,
         max_experiment_seconds=min(900., remaining - reserve), max_experiments=args.max_experiments)
     publications = []
+    fallback_state = {"done": False, "info": None}
+
+    def publish_fallback():
+        """Publish the constant-predictor submission once, at iteration zero or at the end."""
+        if fallback_state["done"]:
+            return fallback_state["info"]
+        fallback_state["done"] = True
+        fallback_state["info"] = _publish_fallback_submission(
+            task, config, schema, publisher, run, y, metric, classes)
+        return fallback_state["info"]
+
     def accept(spec, result):
         receipt = publisher(spec, result)
         runner.champion_score = result.score
@@ -134,7 +158,8 @@ def main(argv=None):
         except BrokenPipeError:
             pass
     summary = ResearchController(QwenPlanner.from_env(), runner, run_directory=run / "journals",
-                                limits=limits, on_accept=accept).run(task)
+                                limits=limits, on_accept=accept,
+                                on_baseline_failed=publish_fallback).run(task)
     # Final blending happens inside the remaining budget and before the audit;
     # it never trains and cannot corrupt the published submission on failure.
     blend = None
@@ -146,10 +171,7 @@ def main(argv=None):
         except Exception as exc:
             blend = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"[:500]}
             print("BLEND skipped:", blend["error"], flush=True)
-    fallback = None
-    if summary.best_result is None:
-        fallback = _publish_fallback_submission(task, config, schema, publisher,
-                                                run, y, metric, classes)
+    fallback = publish_fallback() if summary.best_result is None else fallback_state["info"]
     final = {"source": "real_training", "task": asdict(task), "research": asdict(summary),
              "blend": blend, "fallback": fallback,
              "audit": None, "submission_check": None, "elapsed_s": None}

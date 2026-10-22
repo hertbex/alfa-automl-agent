@@ -102,7 +102,7 @@ def run_task(task_file, seconds, experiments):
         raise RuntimeError('No successful trained model')
 
 
-def main(argv=None, *, default_seconds=10500, default_experiments=20):
+def main(argv=None, *, default_seconds=10740, default_experiments=20):
     for name in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS'):
         os.environ[name]='8'
     parser = argparse.ArgumentParser(description=__doc__)
