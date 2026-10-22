@@ -6,6 +6,33 @@
 скачаны настоящие открытые датасеты по ссылкам из PDF кейса. Источники и SHA256
 записаны в `work/official/data-provenance.json`. Датасеты не включаются в исходники.
 
+## Алгоритмы обучения
+
+Агент больше не привязан к CatBoost. Зарегистрированные семейства
+(`qwen_research/algorithms.py`), все обучаются с нуля:
+
+| Семейство | Библиотека | Особенности |
+|---|---|---|
+| catboost | catboost | нативные категории, зарезервированный baseline |
+| lightgbm | lightgbm | category-dtype, early stopping на development |
+| xgboost | xgboost | enable_categorical, числовое кодирование меток |
+| hist_gradient_boosting | scikit-learn | NaN без импутации, без внешних зависимостей |
+| random_forest | scikit-learn | импутация медианами fit-строк |
+| linear | scikit-learn | one-hot (min_frequency=25) + стандартизация; Ridge/LogisticRegression |
+| mlp_torch | torch | MLP с dropout, AdamW, ручной early stopping по valid-loss |
+
+Список для Qwen формируется по фактическому импорту библиотеки: если импорт
+падает (например, LightGBM без libomp на macOS), семейство не предлагается.
+Каждое семейство имеет свой строгий контракт параметров (обязательные ключи,
+границы, опции) — схема передаётся Qwen в `constraints.algorithm_schemas`.
+Сравнение всех семейств идёт на одном и том же development split той же
+метрикой; общие трансформации `add_missing_count`/`log_target` доступны всем,
+`class_weighting` — семействам с поддержкой весов классов.
+
+Не-catboost модели сохраняются как единый бандл `model.joblib`
+(предобработка + обученная модель); `predict` перезагружает его без
+обучения и API так же, как `model.cbm` для CatBoost.
+
 ## Обучение с настоящим Qwen
 
 ```bash

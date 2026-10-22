@@ -11,44 +11,30 @@ from pathlib import Path
 
 from .contracts import ExperimentResult
 from .journal import Redactor, atomic_json
+from .algorithms import (CATBOOST as CATBOOST_ALGORITHM, FAMILIES as ALGORITHM_FAMILIES,
+                         AlgorithmError, available_algorithms, prepare_and_fit,
+                         predict_family, save_model_bundle,
+                         validate_parameters as validate_family_parameters)
 
 
 class DataError(ValueError):
     pass
 
 
-DEFAULT_PARAMETERS = {"iterations": 400, "depth": 6, "learning_rate": 0.07,
-                      "l2_leaf_reg": 3.0, "add_missing_count": True, "log_target": False}
-BOUNDS = {"iterations": (50, 3000, int), "depth": (3, 10, int),
-          "learning_rate": (0.005, 0.3, float), "l2_leaf_reg": (0.1, 100., float),
-          "random_strength": (0., 10., float), "bagging_temperature": (0., 5., float),
-          "rsm": (0.5, 1., float), "border_count": (32, 254, int)}
+# CatBoost stays the reserved baseline family; its contract is unchanged.
+DEFAULT_PARAMETERS = dict(ALGORITHM_FAMILIES[CATBOOST_ALGORITHM]["defaults"])
+BOUNDS = ALGORITHM_FAMILIES[CATBOOST_ALGORITHM]["bounds"]
+
+
+def validated_algorithm_parameters(algorithm, raw, task_type, *, require_full=False):
+    try:
+        return validate_family_parameters(algorithm, raw, task_type, require_full=require_full)
+    except AlgorithmError as exc:
+        raise DataError(str(exc)) from None
 
 
 def validated_parameters(raw, task_type, *, require_full=False):
-    if not isinstance(raw, dict) or set(raw) - (set(BOUNDS) | {
-            "add_missing_count", "log_target", "auto_class_weights"}):
-        raise DataError("Unsupported CatBoost parameter; use the allowed parameter schema")
-    if require_full and {"iterations", "depth", "learning_rate", "l2_leaf_reg"} - set(raw):
-        raise DataError("Return a complete configuration: iterations, depth, learning_rate, l2_leaf_reg are required")
-    result = dict(DEFAULT_PARAMETERS)
-    for key, value in raw.items():
-        if key in BOUNDS:
-            low, high, kind = BOUNDS[key]
-            if (isinstance(value, bool) or not isinstance(value, (int, float))
-                    or not math.isfinite(value) or not low <= value <= high
-                    or (kind is int and int(value) != value)):
-                raise DataError("CatBoost parameter outside allowed bounds: " + key)
-            result[key] = kind(value)
-        elif key in {"add_missing_count", "log_target"}:
-            if type(value) is not bool or (key == "log_target" and value and task_type != "regression"):
-                raise DataError("Invalid transform option: " + key)
-            result[key] = value
-        elif key == "auto_class_weights":
-            if task_type != "classification" or value not in (None, "Balanced", "SqrtBalanced"):
-                raise DataError("Invalid auto_class_weights")
-            result[key] = value
-    return result
+    return validated_algorithm_parameters(CATBOOST_ALGORITHM, raw, task_type, require_full=require_full)
 
 
 def file_hash(path):
@@ -194,8 +180,8 @@ def _score(kind, truth, prediction):
         f1_score(truth, prediction, average="macro", zero_division=0))
 
 
-def _worker(config_path, directory, parameters, threads, mode="research", fixed_iterations=None,
-            champion_score=None):
+def _worker(config_path, directory, algorithm, parameters, threads, mode="research",
+            fixed_iterations=None, champion_score=None):
     # Child gets no API credential and performs no network or generated-code execution.
     os.environ.pop("OPENAI_API_KEY", None)
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -206,10 +192,9 @@ def _worker(config_path, directory, parameters, threads, mode="research", fixed_
     started = time.monotonic()
     try:
         import numpy as np
-        from catboost import CatBoostClassifier, CatBoostRegressor
         config = json.loads(Path(config_path).read_text())
         kind = config["task_type"]
-        parameters = validated_parameters(parameters, kind)
+        parameters = validated_algorithm_parameters(algorithm, parameters, kind)
         effective_parameters = dict(parameters)
         atomic_json(directory / "progress.json", {"stage": "loading_real_data", "elapsed_s": time.monotonic() - started})
         _, sample, x, xt, y, cat = load_frames(config)
@@ -227,24 +212,40 @@ def _worker(config_path, directory, parameters, threads, mode="research", fixed_
         if mode == "audit":
             fit = fit + valid
             valid = config["audit_indices"]
-            parameters["iterations"] = int(fixed_iterations)
+            if algorithm == CATBOOST_ALGORITHM:
+                parameters["iterations"] = int(fixed_iterations)
         labels = np.log1p(y) if log_target else y
-        constructor = CatBoostRegressor if kind == "regression" else CatBoostClassifier
-        parameters.update(thread_count=threads, random_seed=config["seed"],
-                          allow_writing_files=False, verbose=False)
-        if kind == "regression":
-            parameters["loss_function"] = "RMSE"
+        if algorithm == CATBOOST_ALGORITHM:
+            from catboost import CatBoostClassifier, CatBoostRegressor
+            constructor = CatBoostRegressor if kind == "regression" else CatBoostClassifier
+            parameters.update(thread_count=threads, random_seed=config["seed"],
+                              allow_writing_files=False, verbose=False)
+            if kind == "regression":
+                parameters["loss_function"] = "RMSE"
+            else:
+                parameters["loss_function"] = "Logloss" if y.nunique() == 2 else "MultiClass"
+                if config.get("optimize_macro_f1"):
+                    parameters["eval_metric"] = "TotalF1:average=Macro;use_weights=false"
+            model = constructor(**parameters)
+            kwargs = {} if mode == "audit" else {"eval_set": (x.iloc[valid], labels.iloc[valid]),
+                        "early_stopping_rounds": 80, "use_best_model": True}
+            atomic_json(directory / "progress.json", {"stage": "fitting_audit" if mode == "audit" else "fitting_validation",
+                                                      "elapsed_s": time.monotonic() - started})
+            model.fit(x.iloc[fit], labels.iloc[fit], cat_features=cat, **kwargs)
+            prediction = model.predict(x.iloc[valid]).reshape(-1)
+            best_iterations = int(model.tree_count_)
+            source = "real_catboost_training"
         else:
-            parameters["loss_function"] = "Logloss" if y.nunique() == 2 else "MultiClass"
-            if config.get("optimize_macro_f1"):
-                parameters["eval_metric"] = "TotalF1:average=Macro;use_weights=false"
-        model = constructor(**parameters)
-        kwargs = {} if mode == "audit" else {"eval_set": (x.iloc[valid], labels.iloc[valid]),
-                    "early_stopping_rounds": 80, "use_best_model": True}
-        atomic_json(directory / "progress.json", {"stage": "fitting_audit" if mode == "audit" else "fitting_validation",
-                                                  "elapsed_s": time.monotonic() - started})
-        model.fit(x.iloc[fit], labels.iloc[fit], cat_features=cat, **kwargs)
-        prediction = model.predict(x.iloc[valid]).reshape(-1)
+            atomic_json(directory / "progress.json", {"stage": "fitting_audit" if mode == "audit" else "fitting_validation",
+                                                      "elapsed_s": time.monotonic() - started})
+            prep, model, best_iterations = prepare_and_fit(
+                algorithm, kind, parameters, x.iloc[fit], labels.iloc[fit],
+                None if mode == "audit" else x.iloc[valid],
+                None if mode == "audit" else labels.iloc[valid],
+                x, xt, cat, threads=threads, seed=config["seed"],
+                optimize_macro_f1=config.get("optimize_macro_f1"))
+            prediction = predict_family(algorithm, kind, model, prep.transform(x.iloc[valid])).reshape(-1)
+            source = "real_" + algorithm + "_training"
         if log_target:
             prediction = np.expm1(prediction)
         if kind == "classification":
@@ -252,10 +253,9 @@ def _worker(config_path, directory, parameters, threads, mode="research", fixed_
         score = _score(kind, y.iloc[valid], prediction)
         if not math.isfinite(score):
             raise DataError("Scorer returned a non-finite result")
-        best_iterations = int(model.tree_count_)
         diagnostics = {"validation_rows": len(valid), "fit_rows": len(fit),
-                       "best_iterations": best_iterations, "source": "real_catboost_training",
-                       "effective_parameters": effective_parameters}
+                       "best_iterations": best_iterations, "source": source,
+                       "effective_parameters": effective_parameters, "algorithm": algorithm}
         if kind == "classification":
             from sklearn.metrics import accuracy_score, f1_score
             diagnostics.update(accuracy=float(accuracy_score(y.iloc[valid], prediction)),
@@ -268,13 +268,26 @@ def _worker(config_path, directory, parameters, threads, mode="research", fixed_
         artifacts = {}
         improved = champion_score is None or (score < champion_score if kind == "regression" else score > champion_score)
         diagnostics["full_refit_performed"] = mode == "research" and improved
+        refit_parameters = None
         if mode == "research" and improved:
             atomic_json(directory / "progress.json", {"stage": "refitting_full_train", "validation_score": score,
                                                       "elapsed_s": time.monotonic() - started})
-            parameters["iterations"] = best_iterations
-            final_model = constructor(**parameters)
-            final_model.fit(x, labels, cat_features=cat)
-            test_prediction = final_model.predict(xt).reshape(-1)
+            if algorithm == CATBOOST_ALGORITHM:
+                parameters["iterations"] = best_iterations
+                refit_parameters = dict(parameters)
+                final_model = constructor(**parameters)
+                final_model.fit(x, labels, cat_features=cat)
+                test_prediction = final_model.predict(xt).reshape(-1)
+            else:
+                refit_parameters = dict(parameters)
+                iterations_key = ALGORITHM_FAMILIES[algorithm]["iterations_key"]
+                if best_iterations and iterations_key:
+                    refit_parameters[iterations_key] = best_iterations
+                prep_full, final_model, _ = prepare_and_fit(
+                    algorithm, kind, refit_parameters, x, labels, None, None, x, xt, cat,
+                    threads=threads, seed=config["seed"],
+                    optimize_macro_f1=config.get("optimize_macro_f1"))
+                test_prediction = predict_family(algorithm, kind, final_model, prep_full.transform(xt)).reshape(-1)
             if log_target:
                 test_prediction = np.expm1(test_prediction)
             if kind == "classification":
@@ -282,13 +295,24 @@ def _worker(config_path, directory, parameters, threads, mode="research", fixed_
             sample[config["target"]] = test_prediction
             csv_path = directory / "candidate.csv"
             sample.to_csv(csv_path, index=False)
-            model_path = directory / "model.cbm"
-            final_model.save_model(str(model_path))
+            if algorithm == CATBOOST_ALGORITHM:
+                model_path = directory / "model.cbm"
+                final_model.save_model(str(model_path))
+            else:
+                model_path = directory / "model.joblib"
+                save_model_bundle(model_path, algorithm=algorithm, task_type=kind,
+                    prep=prep_full, model=final_model,
+                    classes=sorted(y.unique()) if kind == "classification" else None,
+                    feature_columns=list(x.columns), categorical_columns=cat,
+                    log_target=log_target, add_missing_count=add_missing)
             metadata = directory / "model-metadata.json"
-            atomic_json(metadata, {"parameters": parameters, "log_target": log_target,
+            atomic_json(metadata, {"algorithm": algorithm, "parameters": dict(refit_parameters),
+                "audit_parameters": dict(refit_parameters),
+                "log_target": log_target,
                 "add_missing_count": add_missing, "feature_columns": list(x.columns),
                 "categorical_columns": cat, "validation_id": config["validation_id"],
                 "best_iterations": best_iterations, "target": config["target"], "task_type": kind,
+                "classes": sorted(y.unique()) if kind == "classification" else None,
                 "data_fingerprint": config.get("data_fingerprint") or data_fingerprint(config["data_directory"])})
             artifacts = {"submission": str(csv_path.resolve()), "model": str(model_path.resolve()),
                          "metadata": str(metadata.resolve())}
@@ -302,7 +326,7 @@ def _worker(config_path, directory, parameters, threads, mode="research", fixed_
             "error": Redactor().clean(f"{type(exc).__name__}: {exc}")[:1500]})
 
 
-class CatBoostRunner:
+class TabularRunner:
     def __init__(self, config_path, artifacts_root, *, threads=8, memory_gb=32, baseline_from=None):
         self.config_path = str(Path(config_path).resolve())
         self.artifacts_root = Path(artifacts_root).resolve()
@@ -313,6 +337,8 @@ class CatBoostRunner:
         self.seen_effective = set()
         self.champion_score = None
         self.baseline_parameters = json.loads(Path(self.config_path).read_text()).get("baseline_parameters", dict(DEFAULT_PARAMETERS))
+        # Only families whose library actually imports here can be executed.
+        self.algorithms = set(available_algorithms())
 
     def _cached_baseline(self, task, spec):
         import shutil
@@ -350,14 +376,14 @@ class CatBoostRunner:
         return ExperimentResult(spec.experiment_id, "succeeded", task.metric, task.validation_id,
             score=cached["score"], duration_s=time.monotonic() - started, diagnostics=diagnostics, artifacts=artifacts)
 
-    def _launch(self, ident, parameters, timeout_s, mode="research", fixed_iterations=None,
+    def _launch(self, ident, algorithm, parameters, timeout_s, mode="research", fixed_iterations=None,
                 champion_score=None):
         import psutil
         import uuid
         directory = self.artifacts_root / (ident + "-" + uuid.uuid4().hex[:8])
         directory.mkdir()
         process = multiprocessing.get_context("spawn").Process(target=_worker, args=(
-            self.config_path, str(directory), parameters, self.threads, mode, fixed_iterations, champion_score))
+            self.config_path, str(directory), algorithm, parameters, self.threads, mode, fixed_iterations, champion_score))
         started = time.monotonic()
         process.start()
         stopped = None
@@ -410,22 +436,38 @@ class CatBoostRunner:
     def run(self, task, spec, *, timeout_s):
         if spec.proposal.feature_code is not None:
             raise DataError("Generated feature code is not supported by this local runner")
-        if spec.proposal.algorithm not in ("baseline", "catboost"):
-            raise DataError("This runner supports catboost only")
-        parameters = dict(self.baseline_parameters) if spec.proposal.algorithm == "baseline" else validated_parameters(
-            dict(spec.proposal.parameters), task.task_type, require_full=True)
-        identity = json.dumps(parameters, sort_keys=True)
+        requested = spec.proposal.algorithm
+        if requested == "baseline":
+            algorithm, parameters = CATBOOST_ALGORITHM, dict(self.baseline_parameters)
+        elif requested in self.algorithms:
+            algorithm = requested
+            parameters = validated_algorithm_parameters(
+                requested, dict(spec.proposal.parameters), task.task_type, require_full=True)
+        else:
+            raise DataError("This runner supports only available registered algorithms: "
+                            + ", ".join(sorted(self.algorithms)))
+        identity = algorithm + ":" + json.dumps(parameters, sort_keys=True)
         if identity in self.seen_effective:
             raise DataError("Duplicate effective configuration: defaults already evaluated; change a meaningful parameter")
         self.seen_effective.add(identity)
-        if spec.proposal.algorithm == "baseline" and self.baseline_from:
+        if requested == "baseline" and self.baseline_from:
             return self._cached_baseline(task, spec)
-        result = self._launch(spec.experiment_id, parameters, timeout_s, champion_score=self.champion_score)
+        result = self._launch(spec.experiment_id, algorithm, parameters, timeout_s,
+                              champion_score=self.champion_score)
         return ExperimentResult(spec.experiment_id, result["status"], task.metric, task.validation_id,
             score=result["score"], duration_s=result["duration_s"], diagnostics=result["diagnostics"],
             artifacts=result["artifacts"], error=result.get("error", ""))
 
     def audit(self, spec, best_result, *, timeout_s):
         metadata = json.loads(Path(best_result.artifacts["metadata"]).read_text())
-        parameters = dict(self.baseline_parameters) if spec.proposal.algorithm == "baseline" else dict(spec.proposal.parameters)
-        return self._launch("audit", parameters, timeout_s, mode="audit", fixed_iterations=metadata["best_iterations"])
+        algorithm = metadata.get("algorithm", CATBOOST_ALGORITHM)
+        if algorithm == CATBOOST_ALGORITHM or "audit_parameters" not in metadata:
+            # Legacy/primary path: the recorded best iteration count fixes the refit.
+            parameters = dict(self.baseline_parameters) if spec.proposal.algorithm == "baseline" else dict(spec.proposal.parameters)
+            return self._launch("audit", algorithm, parameters, timeout_s, mode="audit",
+                                fixed_iterations=metadata["best_iterations"])
+        return self._launch("audit", algorithm, dict(metadata["audit_parameters"]), timeout_s, mode="audit")
+
+
+# Backwards-compatible name for earlier integrations and tests.
+CatBoostRunner = TabularRunner

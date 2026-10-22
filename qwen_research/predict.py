@@ -1,4 +1,4 @@
-"""Predict with a locally trained CatBoost model; no API call or training."""
+"""Predict with a locally trained model of any registered algorithm; no API/training."""
 from __future__ import annotations
 
 import argparse
@@ -49,25 +49,42 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
     if metadata["add_missing_count"]:
         x[generated] = x.isna().sum(axis=1)
     x = x[columns]
-    model = (CatBoostRegressor if task_type == "regression" else CatBoostClassifier)()
-    model.load_model(str(directory / "model.cbm"))
-    if list(model.feature_names_) != columns:
-        raise DataError("Model feature names conflict with metadata")
-    predictions = model.predict(x, thread_count=threads).reshape(-1)
+    algorithm = metadata.get("algorithm", "catboost")
+    if algorithm == "catboost":
+        model_file = directory / "model.cbm"
+        model = (CatBoostRegressor if task_type == "regression" else CatBoostClassifier)()
+        model.load_model(str(model_file))
+        if list(model.feature_names_) != columns:
+            raise DataError("Model feature names conflict with metadata")
+        predictions = model.predict(x, thread_count=threads).reshape(-1)
+        classes = [str(value) for value in model.classes_] if task_type == "classification" else None
+        source = "saved_real_catboost_model"
+    else:
+        import joblib
+        model_file = directory / "model.joblib"
+        bundle = joblib.load(model_file)
+        if (not hasattr(bundle, "predict") or getattr(bundle, "algorithm", None) != algorithm
+                or bundle.task_type != task_type or list(bundle.feature_columns) != columns):
+            raise DataError("Saved model bundle conflicts with metadata")
+        predictions = bundle.predict(x).reshape(-1)
+        classes = bundle.classes
+        source = "saved_real_model_" + algorithm
     if metadata.get("log_target"):
         if task_type != "regression":
             raise DataError("log_target is only valid for regression")
         predictions = np.expm1(predictions)
     if task_type == "classification":
+        if not classes:
+            raise DataError("Classification metadata needs the trained class list")
         predictions = predictions.astype(str)
     sample[target] = predictions
     rule = PredictionRule("number") if task_type == "regression" else PredictionRule(
-        "label", tuple(str(c) for c in model.classes_))
+        "label", tuple(str(c) for c in classes))
     schema = SubmissionSchema.from_sample(sample_path, id_columns=tuple(ids), rules={target: rule})
     output = Path(output_path).resolve()
     if output.suffix.lower() != ".csv":
         raise DataError("Prediction output must be a .csv file")
-    if output in {Path(test_path).resolve(), Path(sample_path).resolve(), Path(test_path).resolve().parent / "train.csv", directory / "model.cbm",
+    if output in {Path(test_path).resolve(), Path(sample_path).resolve(), Path(test_path).resolve().parent / "train.csv", model_file,
                   directory / "model-metadata.json"}:
         raise DataError("Output must not overwrite input data or model files")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -79,7 +96,7 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         os.replace(temporary, output)
     finally:
         Path(temporary).unlink(missing_ok=True)
-    return {"source": "saved_real_catboost_model", "output": str(output),
+    return {"source": source, "output": str(output),
             "rows": len(sample), "api_requests": 0, "validation_id": metadata["validation_id"]}
 
 

@@ -15,9 +15,10 @@ from .contracts import ResearchLimits, TaskSpec
 from .controller import ResearchController
 from .journal import atomic_json
 from .planner import QwenPlanner
+from .algorithms import FAMILIES as ALGORITHM_FAMILIES, algorithm_schemas, available_algorithms
 from .preflight import write_config
 from .submission import PredictionRule, SubmissionPublisher, SubmissionSchema, inspect_submission
-from .tabular import BOUNDS, DEFAULT_PARAMETERS, CatBoostRunner, DataError, load_frames, prepare_data
+from .tabular import DEFAULT_PARAMETERS, DataError, TabularRunner, load_frames, prepare_data
 
 
 def main(argv=None):
@@ -64,27 +65,30 @@ def main(argv=None):
         atomic_json(config_path, config)
     metric = "RMSE" if args.task_type == "regression" else "Macro F1"
     directions = "minimize" if args.task_type == "regression" else "maximize"
+    # Only families whose library imports in this environment are offered.
+    allowed = tuple(name for name in available_algorithms()
+                    if args.task_type in ALGORITHM_FAMILIES[name]["task_types"])
     task = TaskSpec(args.data.resolve().name + "-" + args.task_type, args.task_type, args.target,
-        metric, directions, config["validation_id"], ("catboost",),
+        metric, directions, config["validation_id"], allowed,
         description=args.task_description.read_text() if args.task_description else
-            "Train CatBoost from scratch on this task. Choose parameters grounded in diagnostics. "
-            "All scores are measured on a fixed development split. A separate audit set is not used for selection.",
+            "Train a model from scratch on this task. Choose the algorithm family and its full "
+            "parameter configuration grounded in measured diagnostics; different families are "
+            "compared on the same fixed development split. All scores are real training results. "
+            "A separate audit set is not used for selection.",
         feature_summary=config["feature_summary"], constraints={"max_threads": args.threads,
             "max_experiment_seconds": min(900., args.seconds - reserve),
             "memory_gb": args.memory_gb, "feature_code_supported": False,
             "baseline_algorithm": "catboost", "baseline_parameters": baseline_parameters,
-            "required_parameters": ["iterations", "depth", "learning_rate", "l2_leaf_reg"],
-            "parameter_bounds": {name: {"min": low, "max": high, "type": kind.__name__}
-                                 for name, (low, high, kind) in BOUNDS.items()},
-            "optional_parameters": {"add_missing_count": "boolean", "log_target":
-                "regression only, nonnegative target", "auto_class_weights": "classification: null, Balanced or SqrtBalanced"}})
+            "algorithm_schemas": algorithm_schemas(allowed),
+            "schema_note": "For the chosen algorithm return every required key and only keys from "
+                           "bounds/options; unknown or out-of-bounds parameters are rejected."})
     _, _, _, _, y, _ = load_frames(config)
     rule = PredictionRule("number") if args.task_type == "regression" else PredictionRule("label", tuple(sorted(y.unique())))
     schema = SubmissionSchema.from_sample(args.data / "sample_submission.csv",
         id_columns=tuple(c for c in __import__("pandas").read_csv(args.data / "sample_submission.csv", nrows=0).columns
                          if c != args.target), rules={args.target: rule})
     write_config(schema, task.task_id, run / "preflight-config.json")
-    runner = CatBoostRunner(config_path, run / "experiments", threads=args.threads, memory_gb=args.memory_gb,
+    runner = TabularRunner(config_path, run / "experiments", threads=args.threads, memory_gb=args.memory_gb,
                            baseline_from=args.baseline_from)
     publisher = SubmissionPublisher(task, schema, artifacts_root=runner.artifacts_root,
                                     output_path=args.published_output or run / "submission.csv")
