@@ -14,6 +14,7 @@ from .journal import Redactor, atomic_json
 from .metrics import (MetricError, align_probability_matrix, compute_metric, final_prediction_values,
                       improved as metric_improved, metric_requires_probabilities, metric_spec,
                       output_format, per_class_f1)
+from .dictionary import read_dictionary
 from .algorithms import (CATBOOST as CATBOOST_ALGORITHM, FAMILIES as ALGORITHM_FAMILIES,
                          AlgorithmError, available_algorithms, prepare_and_fit,
                          predict_family, predict_proba_family, save_model_bundle,
@@ -116,8 +117,7 @@ def load_frames(config):
 
 
 def prepare_data(data_directory, target, task_type, destination, *, seed=42,
-                 audit_fraction=0.15, group_column=None, time_column=None,
-                 metric=None, contract=None, positive_class=None):
+                 audit_fraction=0.15, group_column=None, time_column=None):
     import numpy as np
     import pandas as pd
     from sklearn.model_selection import GroupShuffleSplit, train_test_split
@@ -128,22 +128,9 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
     config = {"data_directory": str(Path(data_directory).resolve()), "target": target,
               "task_type": task_type, "seed": seed,
               "exclude_features": [c for c in (group_column, time_column) if c]}
-    metric = metric or ('RMSE' if task_type == 'regression' else 'Macro F1')
-    if metric not in METRICS or METRICS[metric][0] != task_type:
-        raise DataError('Metric conflicts with task type')
-    raw_sample = pd.read_csv(Path(data_directory)/'sample_submission.csv', nrows=0)
-    raw_test = pd.read_csv(Path(data_directory)/'test.csv', nrows=0)
-    classes = (pd.read_csv(Path(data_directory)/'train.csv', usecols=[target], dtype=str)[target].dropna().unique()
-               if METRICS[metric][2] == 'probability' else ())
-    if positive_class is None and contract:
-        mapping = contract.get('probability_columns', {})
-        if len(mapping) == 1:
-            positive_class = next(iter(mapping.values()))
-    trusted = output_contract(list(raw_sample), list(raw_test), target, task_type, metric, classes, positive_class)
-    if contract and any(contract.get(k) != trusted[k] for k in trusted):
-        raise DataError('Output contract conflicts with supplied files')
-    config.update(trusted)
     train, sample, x, _, y, cat = load_frames(config)
+    # A class rarer than three rows cannot survive the fit/valid/audit split;
+    # fail loudly instead of silently dropping classes.
     if task_type == 'classification' and y.value_counts().min() < 3:
         raise DataError('Rare class has fewer than 3 rows: cannot preserve every class across fit/validation/audit; no classes are dropped')
     index = np.arange(len(train))
@@ -206,7 +193,6 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
         "fit": fit.tolist(), "valid": valid.tolist(), "audit": audit.tolist(),
         "oof_folds": fold_info["folds"] if fold_info else None,
         "target": target, "task_type": task_type,
-        "metric": metric, "output_contract": trusted,
         "excluded": config["exclude_features"]}, sort_keys=True).encode()).hexdigest()
     summary = {"train_rows": len(train), "test_rows": len(sample), "features": len(x.columns),
         "categorical_columns": cat, "numeric_columns": [c for c in x if c not in cat],
@@ -306,7 +292,6 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         import numpy as np
         config = json.loads(Path(config_path).read_text(encoding="utf-8"))
         kind = config["task_type"]
-        metric = config.get('metric', 'RMSE' if kind == 'regression' else 'Macro F1')
         parameters = validated_algorithm_parameters(algorithm, parameters, kind)
         effective_parameters = dict(parameters)
         atomic_json(directory / "progress.json", {"stage": "loading_real_data", "elapsed_s": time.monotonic() - started})
@@ -339,7 +324,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             parameters.update(thread_count=threads, random_seed=config["seed"],
                               allow_writing_files=False, verbose=False)
             if kind == "regression":
-                parameters["loss_function"] = "MAE" if metric == "MAE" else "RMSE"
+                # Match the training loss to the recorded target metric.
+                parameters["loss_function"] = "MAE" if metric_name == "MAE" else "RMSE"
             else:
                 parameters["loss_function"] = "Logloss" if y.nunique() == 2 else "MultiClass"
                 if optimize_macro_f1:

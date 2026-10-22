@@ -611,13 +611,10 @@ class TabularBundle:
 
     @property
     def classes_(self):
+        """sklearn-style alias for the saved class list."""
         return self.classes
 
-    def predict_proba(self, frame, **kwargs):
-        return predict_proba_family(self.algorithm, self.model,
-                                   self.prep.transform(frame[self.feature_columns]))[0]
-
-    def predict(self, frame, **kwargs):
+    def predict(self, frame):
         matrix = self.prep.transform(frame[self.feature_columns])
         return predict_family(self.algorithm, self.task_type, self.model, matrix)
 

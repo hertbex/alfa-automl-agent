@@ -12,8 +12,6 @@ import time
 
 from .journal import atomic_json
 from .tabular import DataError
-from .metrics import METRICS, detect_metric, output_contract
-from .dictionary import read_dictionary
 
 
 def discover_task(task_path):
@@ -64,7 +62,7 @@ def discover_task(task_path):
     # No target names, dataset identities or learned parameters are hardcoded.
     return {'task_file': str(path), 'task_type': kind, 'metric': metric,
             'target': target, 'files': {k:str(v) for k,v in selected.items()},
-            **contract, 'dictionary_summary': dictionary_summary}
+            'id_columns':[c for c in sample_columns if c != target]}
 
 
 def run_task(task_file, seconds, experiments):
@@ -99,7 +97,7 @@ def run_task(task_file, seconds, experiments):
         '--max-experiments',str(experiments),'--threads','8',
         '--output',str(workspace/'runs'),'--task-description',str(path),
         '--published-output',str(root/'submission.csv'),'--skip-audit',
-        '--adaptive-baseline', '--output-contract',str(workspace/'platform-spec.json')])
+        '--adaptive-baseline'])
     if code:
         raise RuntimeError('No successful trained model')
 

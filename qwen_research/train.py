@@ -82,11 +82,9 @@ def main(argv=None):
     config_path = run / "data-config.json"
     print("REAL RUN", run, flush=True)
     config = prepare_data(args.data, args.target, args.task_type, config_path,
-        group_column=args.group_column, time_column=args.time_column, metric=args.metric,
-        contract=json.loads(args.output_contract.read_text()) if args.output_contract else None,
-        positive_class=args.positive_class)
+        group_column=args.group_column, time_column=args.time_column)
     baseline_parameters = dict(DEFAULT_PARAMETERS)
-    if args.adaptive_baseline and args.task_type == "classification" and config['metric'] == 'Macro F1':
+    if args.adaptive_baseline and args.task_type == "classification" and config["metric"] == "Macro F1":
         counts = config["feature_summary"]["target_summary_development_only"]["class_counts"]
         if max(counts.values()) / min(counts.values()) >= 10:
             baseline_parameters["auto_class_weights"] = "SqrtBalanced"
