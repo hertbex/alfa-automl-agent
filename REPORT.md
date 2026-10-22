@@ -573,3 +573,21 @@ graceful llm_unavailable, код 0). Таким образом, проверен
 который по указанию пользователя не запускался.
 
 **Публикация:** запись отчёла отправлена в GitHub main.
+
+## Запись 014 от 2026-10-22 — Этап 5: граф StateGraph и логика Агента 3
+
+**Задача:** реализовать этап 5 плана миграции — декларативную сборку цикла AutoResearch на StateGraph (Dual-Runtime: langgraph при наличии, иначе встроенный совместимый движок) с логикой Агента 3 поверх существующих компонентов.
+
+**Реализовано:**
+- qwen_research/mas_graph.py: граф ВХОД -> baseline (Агент 2) -> критик (Агент 3) <-> тренер (Агент 2) -> ВЫХОД; условные рёбра (execute/reask/finish после критика; critic/finish после тренера).
+- Узлы оборачивают фактический код: baseline Hypothesis + ExperimentRunner.run, QwenPlanner.propose, SubmissionPublisher (публикация чемпиона только при реальном улучшении, атомарно).
+- Сохранены инварианты ResearchController: baseline до первого вызова LLM; ограниченные повторные запросы при невалидном JSON (max_format_repairs); отказ от дубликатов гипотез с лимитом max_duplicate_proposals; жёсткий дедлайн (total - reserve) и лимит экспериментов; журнал Journal.
+- Dual-Runtime StateGraph: try-import langgraph, fallback-движок с редьюсером experiment_journal (operator.add).
+
+**Основные файлы:** qwen_research/mas_graph.py (новый), tests/test_mas_graph.py (новый).
+
+**Проверено (pytest tests/test_mas_graph.py): 10 passed, 1 skipped** (skip = langgraph не установлен в окружении, fallback-ветка покрыта). Сценарии: baseline раньше LLM; накопление журнала; публикация только при улучшении; повторная публикация чемпиона; лимит экспериментов; дедлайн; дубликаты; bounded repair; отказавший baseline не роняет цикл.
+
+**Регресс:** pytest tests/ — 5 failed / 119 passed. Те же 5 тестов падают на main без моих изменений (symlink/FIFO и архивная проверка — проблемы окружения Windows), к этапу 5 не относятся.
+
+**Ограничения / не проверено:** реальный API Qwen и реальное обучение в графе не запускались — только stub-компоненты в tests/; интеграция mas_graph в solution.py/run_local.py (замена ResearchController) не выполнялась — контроллер остаётся рабочим оркестратором по умолчанию; ветка langgraph не покрыта тестами в этом окружении.
