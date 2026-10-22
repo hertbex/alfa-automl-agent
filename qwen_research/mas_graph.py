@@ -17,7 +17,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import (Annotated, Any, Callable, Dict, List, Literal, Mapping,
-                    Optional)
+                    Optional, TypedDict)
 
 try:  # pragma: no cover - depends on the runtime environment
     from langgraph.graph import END, START, StateGraph
@@ -84,9 +84,35 @@ except ImportError:
 _JOURNAL_REDUCERS = {"experiment_journal": operator.add}
 
 
-class ResearchGraphState(Dict[str, Any]):
-    """Shared graph state. Mutable objects (runner, publisher, ...) are passed
-    by reference; experiment_journal is the accumulating reducer key."""
+class ResearchGraphState(TypedDict, total=False):
+    """Shared graph state. Keys starting with "_" are node-local scratch and are
+    never read across nodes; mutable objects (sets, lists, runner, publisher)
+    are passed by reference, scalar updates must be returned by nodes."""
+    task: Any
+    limits: Any
+    deadline: float
+    clock: Any
+    attempts: int
+    duplicates: int
+    repairs_used: int
+    seen: Any
+    history: List[Dict[str, Any]]
+    experiment_journal: Annotated[List[Dict[str, Any]], operator.add]
+    champion: Optional[str]
+    champion_score: Optional[float]
+    pending_repair: Any
+    decision: Optional[Dict[str, Any]]
+    finish_reason: Optional[str]
+    _new_records: List[Dict[str, Any]]
+    _proposals: Dict[str, Any]
+
+
+def _scalar_updates(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Channel-safe update of every scalar the nodes mutate in place."""
+    return {key: state.get(key) for key in
+            ("attempts", "duplicates", "repairs_used", "champion",
+             "champion_score", "pending_repair", "decision", "finish_reason",
+             "_proposals")}
 
 
 def _baseline_hypothesis() -> Any:
@@ -175,13 +201,11 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
     def baseline_node(state: Dict[str, Any]) -> Dict[str, Any]:
         spec = _spec("e000", _baseline_hypothesis())
         result = execute_spec(state, spec)
-        pending = None
         if (result is None or getattr(result, "status", None) != "succeeded") \
                 and limits.max_repairs_per_experiment:
-            pending = spec
-        return {"attempts": state["attempts"],
-                "experiment_journal": list(state.pop("_new_records", [])),
-                "pending_repair": pending}
+            state["pending_repair"] = spec
+        return {**_scalar_updates(state),
+                "experiment_journal": list(state.pop("_new_records", []))}
 
     def critic_node(state: Dict[str, Any]) -> Dict[str, Any]:
         """Agent 3: one bounded proposal grounded in history and diagnostics."""
@@ -208,7 +232,7 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
                 journal.event("invalid_proposal", error=str(exc), usage=planner.usage())
                 if attempt >= limits.max_format_repairs:
                     state["finish_reason"] = "planner_contract_error"
-                    return {"finish_reason": "planner_contract_error"}
+                    return {**_scalar_updates(state)}
                 feedback = dict(feedback or {}, format_error=str(exc))
         else:  # pragma: no cover - loop always breaks or returns
             return {}
@@ -216,39 +240,46 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
         if decision.action == "stop":
             state["finish_reason"] = "planner_stop"
             journal.event("planner_stop", reason=decision.reason)
-            return {"decision": {"action": "stop", "reason": decision.reason},
-                    "finish_reason": "planner_stop"}
+            return {**_scalar_updates(state),
+                    "decision": {"action": "stop", "reason": decision.reason}}
         if proposal is not None and proposal.fingerprint in state["seen"]:
             state["duplicates"] = state["duplicates"] + 1
             journal.event("duplicate_proposal", title=proposal.title,
                           fingerprint=proposal.fingerprint)
             if state["duplicates"] >= limits.max_duplicate_proposals:
                 state["finish_reason"] = "duplicate_limit"
-                return {"decision": {"action": "stop", "reason": "duplicate proposals"},
-                        "finish_reason": "duplicate_limit"}
+                return {**_scalar_updates(state),
+                        "decision": {"action": "stop", "reason": "duplicate proposals"}}
             # Ask again for a non-duplicate hypothesis without executing this one.
-            return {"decision": None}
-        state.setdefault("_proposals", {})[proposal.fingerprint] = proposal
-        return {"decision": {"action": "experiment", "title": proposal.title,
+            return {**_scalar_updates(state), "decision": None}
+        registry = state.get("_proposals") or {}
+        registry[proposal.fingerprint] = proposal
+        state["_proposals"] = registry
+        return {**_scalar_updates(state),
+                "decision": {"action": "experiment", "title": proposal.title,
                              "fingerprint": proposal.fingerprint}}
 
     def trainer_node(state: Dict[str, Any]) -> Dict[str, Any]:
         decision = state.get("decision") or {}
+        state["decision"] = None
         if decision.get("action") != "experiment":
-            return {}
-        proposal = state.setdefault("_proposals", {}).get(decision["fingerprint"])
+            return _scalar_updates(state)
+        proposal = (state.get("_proposals") or {}).get(decision["fingerprint"])
         if proposal is None:  # pragma: no cover - internal invariant
-            return {"finish_reason": "internal_error"}
+            state["finish_reason"] = "internal_error"
+            return _scalar_updates(state)
         spec = _spec(f"e{state['attempts']:03d}", proposal)
         result = execute_spec(state, spec)
-        pending = None
         if (result is None or getattr(result, "status", None) != "succeeded") \
                 and state["repairs_used"] < limits.max_repairs_per_experiment:
-            pending = spec
-        return {"attempts": state["attempts"],
-                "experiment_journal": list(state.pop("_new_records", [])),
-                "pending_repair": pending,
-                "decision": None}
+            state["pending_repair"] = spec
+        if not state.get("finish_reason"):
+            if state["attempts"] >= limits.max_experiments:
+                state["finish_reason"] = "experiment_limit"
+            elif clock() >= deadline:
+                state["finish_reason"] = "research_deadline"
+        return {**_scalar_updates(state),
+                "experiment_journal": list(state.pop("_new_records", []))}
 
     def route_after_critic(state: Dict[str, Any]) -> Literal["execute", "reask", "finish"]:
         decision = state.get("decision") or {}
@@ -259,15 +290,7 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
         return "reask"
 
     def route_after_trainer(state: Dict[str, Any]) -> Literal["critic", "finish"]:
-        if state.get("finish_reason"):
-            return "finish"
-        if state["attempts"] >= limits.max_experiments:
-            state["finish_reason"] = "experiment_limit"
-            return "finish"
-        if clock() >= deadline:
-            state["finish_reason"] = "research_deadline"
-            return "finish"
-        return "critic"
+        return "finish" if state.get("finish_reason") else "critic"
 
     if engine == "langgraph" or (engine == "auto" and LANGGRAPH_AVAILABLE):
         workflow = StateGraph(ResearchGraphState)
