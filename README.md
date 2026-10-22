@@ -1,3 +1,8 @@
+# Новое: метрики и профайлер
+
+Поддержка MAE/R2/Weighted F1/ROC-AUC/LogLoss, вероятностных CSV,
+словаря признаков и краткого отчёта запуска: [METRICS_AND_PROFILER.md](METRICS_AND_PROFILER.md).
+
 # alfa-automl-agent · Qwen + CatBoost
 
 Локальный цикл уже работает: настоящий Qwen3.8-27B предлагает гипотезы,
