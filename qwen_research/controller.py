@@ -21,7 +21,7 @@ class ResearchSummary:
     elapsed_s: float
     best_spec: Optional[ExperimentSpec]
     best_result: Optional[ExperimentResult]
-    llm_usage: Dict[str, int]
+    llm_usage: Dict[str, Any]
 
 
 class ResearchController:
@@ -60,6 +60,8 @@ class ResearchController:
             if best_result is None:
                 return None
             return {"experiment_id": best_spec.experiment_id, "score": best_result.score,
+                    "duration_s": best_result.duration_s,
+                    "training_duration_s": best_result.diagnostics.get("original_training_seconds", best_result.duration_s),
                     "algorithm": best_spec.proposal.algorithm,
                     "parameters": best_spec.proposal.parameters,
                     "feature_code_hash": best_spec.proposal.fingerprint,
@@ -114,6 +116,8 @@ class ResearchController:
             record = {"experiment_id": spec.experiment_id, "title": spec.proposal.title,
                       "algorithm": spec.proposal.algorithm, "parameters": spec.proposal.parameters,
                       "status": result.status, "score": result.score,
+                      "duration_s": result.duration_s,
+                      "training_duration_s": result.diagnostics.get("original_training_seconds", result.duration_s),
                       "diagnostics": compact(dict(result.diagnostics)), "error": result.error[:1500]}
             history.append(record)
             if result.status != "succeeded":

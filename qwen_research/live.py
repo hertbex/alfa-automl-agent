@@ -8,7 +8,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from .client import LLMError, QwenClient, QwenConfig
+from .client import APIError, LLMError, QwenClient, QwenConfig
 from .contracts import ContractError, TaskSpec
 from .journal import atomic_json
 from .planner import QwenPlanner
@@ -91,6 +91,11 @@ def main(argv=None):
             atomic_json(args.output, result)
             print(json.dumps({"status": result["status"], "experiments_executed": 0,
                               "output": str(args.output.resolve())}, ensure_ascii=False))
+    except APIError as exc:
+        print(json.dumps({"status": "api_error", "code": exc.code, "http_status": exc.status,
+                          "retryable": exc.retryable,
+                          "budget_reset_msk": "03:00" if exc.budget_exceeded else None}), file=sys.stderr)
+        return 1
     except (ContractError, LLMError, OSError, ValueError, TypeError, RecursionError):
         # Do not echo credentials, raw replies, task data, or endpoint error bodies.
         print("Запуск не выполнен: проверьте OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, "

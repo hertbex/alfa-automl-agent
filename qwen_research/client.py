@@ -23,15 +23,19 @@ class LLMBudgetExceeded(LLMError):
 
 
 class APIError(LLMError):
-    def __init__(self, status: Optional[int], retry_after: float = 0):
+    def __init__(self, status: Optional[int], retry_after: float = 0, *, budget_exceeded: bool = False):
         # Never include the response body, URL or authorization header in exceptions.
         self.status = status
         self.retry_after = retry_after
-        super().__init__(f"Qwen HTTP error {status}" if status else "Qwen connection failed")
+        self.budget_exceeded = budget_exceeded
+        self.code = "daily_budget_exceeded" if budget_exceeded else "http_error" if status else "connection_error"
+        super().__init__("Qwen daily budget exceeded; reset at 03:00 MSK" if budget_exceeded
+                         else f"Qwen HTTP error {status}" if status else "Qwen connection failed")
 
     @property
     def retryable(self) -> bool:
-        return self.status is None or self.status == 429 or self.status in {500, 502, 503, 504}
+        return not self.budget_exceeded and (self.status is None or self.status == 429
+                                             or self.status in {500, 502, 503, 504})
 
 
 @dataclass(frozen=True)
@@ -39,10 +43,10 @@ class QwenConfig:
     api_key: str = field(repr=False)
     base_url: str
     model: str
-    timeout_s: float = 45
+    timeout_s: float = 90
     max_requests: int = 24
     max_attempts: int = 3
-    max_output_tokens: int = 2400
+    max_output_tokens: int = 8192
     max_prompt_chars: int = 18000
     temperature: float = 0.6
     top_p: float = 0.95
@@ -50,10 +54,11 @@ class QwenConfig:
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None, **overrides) -> "QwenConfig":
         env = os.environ if env is None else env
-        required = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL")
+        required = ("OPENAI_API_KEY", "OPENAI_BASE_URL")
         if any(not env.get(name, "").strip() for name in required):
-            raise ContractError("Set OPENAI_API_KEY, OPENAI_BASE_URL and OPENAI_MODEL")
-        return cls(api_key=env[required[0]], base_url=env[required[1]], model=env[required[2]], **overrides)
+            raise ContractError("Set OPENAI_API_KEY and OPENAI_BASE_URL")
+        model = env.get("OPENAI_MODEL", "").strip() or "qwen/qwen3.8-27b"
+        return cls(api_key=env[required[0]], base_url=env[required[1]], model=model, **overrides)
 
     def __post_init__(self) -> None:
         if not self.api_key.strip() or "\n" in self.api_key or "\r" in self.api_key:
@@ -104,16 +109,57 @@ def http_transport(url: str, headers: Dict[str, str], payload: Dict[str, Any], t
             retry_after = min(60.0, max(0.0, float(exc.headers.get("Retry-After", "0"))))
         except (ValueError, TypeError):
             retry_after = 0.0
-        exc.close()
-        raise APIError(exc.code, retry_after) from None
+        try:
+            # Inspect only a bounded marker; never propagate the response body.
+            body = exc.read(65536).decode("utf-8", errors="replace").casefold()
+            exhausted = "budget has been exceeded" in body
+        finally:
+            exc.close()
+        raise APIError(exc.code, retry_after, budget_exceeded=exhausted) from None
     except (URLError, TimeoutError, OSError):
         raise APIError(None) from None
     except (UnicodeError, ValueError):
         raise LLMError("Qwen returned invalid HTTP JSON") from None
 
 
+def requests_transport(url: str, headers: Dict[str, str], payload: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:
+    """Primary transport using requests from the organizers' requirements list."""
+    try:
+        import requests
+    except ImportError:
+        raise LLMError("Install the provided requests dependency in the local environment") from None
+    try:
+        with requests.post(url, data=json_text(payload).encode("utf-8"), headers=headers,
+                           timeout=(min(10., timeout_s), timeout_s), allow_redirects=False,
+                           stream=True) as response:
+            limit = 2_000_000 if 200 <= response.status_code < 300 else 65536
+            raw = bytearray()
+            for chunk in response.iter_content(8192):
+                raw.extend(chunk)
+                if len(raw) > limit:
+                    if 200 <= response.status_code < 300:
+                        raise LLMError("Qwen response exceeds size limit")
+                    break
+            if not 200 <= response.status_code < 300:
+                body = bytes(raw[:65536]).decode("utf-8", errors="replace").casefold()
+                try:
+                    retry_after = min(60., max(0., float(response.headers.get("Retry-After", "0"))))
+                except (ValueError, TypeError):
+                    retry_after = 0.
+                raise APIError(response.status_code, retry_after,
+                               budget_exceeded="budget has been exceeded" in body)
+            value = json.loads(bytes(raw).decode("utf-8"))
+            if not isinstance(value, dict):
+                raise LLMError("Qwen response must be an object")
+            return value
+    except requests.RequestException:
+        raise APIError(None) from None
+    except (UnicodeError, ValueError):
+        raise LLMError("Qwen returned invalid HTTP JSON") from None
+
+
 class QwenClient:
-    def __init__(self, config: QwenConfig, *, transport: Callable = http_transport,
+    def __init__(self, config: QwenConfig, *, transport: Callable = requests_transport,
                  clock: Callable = time.monotonic, sleep: Callable = time.sleep):
         self.config = config
         self.transport = transport
@@ -123,6 +169,8 @@ class QwenClient:
         self.prompt_tokens = 0
         self.completion_tokens = 0
         self.usage_responses = 0
+        self.reported_cost = 0.0
+        self.cost_reports = 0
         self.redactor = Redactor([config.api_key])
 
     def complete(self, messages: Sequence[Mapping[str, str]], *, deadline: float) -> str:
@@ -158,6 +206,12 @@ class QwenClient:
                     count = usage.get(key, 0)
                     if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
                         setattr(self, attribute, getattr(self, attribute) + count)
+                cost = usage.get("cost")
+                if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                    import math
+                    if math.isfinite(cost) and cost >= 0:
+                        self.reported_cost += cost
+                        self.cost_reports += 1
             if self.clock() >= deadline:
                 raise LLMBudgetExceeded("Qwen answer arrived after research deadline")
             try:
@@ -175,6 +229,8 @@ class QwenClient:
                 raise LLMError("Malformed Qwen completion envelope") from None
         raise LLMError("Qwen attempts exhausted")
 
-    def usage(self) -> Dict[str, int]:
+    def usage(self) -> Dict[str, Any]:
         return {"requests": self.requests_used, "prompt_tokens": self.prompt_tokens,
-                "completion_tokens": self.completion_tokens, "usage_responses": self.usage_responses}
+                "completion_tokens": self.completion_tokens, "usage_responses": self.usage_responses,
+                "provider_reported_cost": self.reported_cost if self.cost_reports else None,
+                "cost_reports": self.cost_reports, "cost_currency": "unspecified_by_proxy"}

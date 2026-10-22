@@ -19,6 +19,13 @@ Return exactly ONE JSON object, with no prose or thinking text.
 Propose one meaningful, testable change grounded in observed errors. Give a FULL
 configuration, not a diff against hidden state. feature_code=null means no custom
 features. Do not repeat completed or failed configurations. Consider remaining time.
+Use measured training_duration_s to estimate whether another configuration fits
+both remaining time and constraints.max_experiment_seconds. Full-data refitting
+is included when diagnostics.full_refit_performed=true. Nonimproving trials skip
+refitting, so allow extra time if a new configuration improves. Cached retrieval
+time is not training time.
+Avoid increasing depth and iterations beyond the time budget; prefer a cheaper
+meaningful change or stop when there is no time for another complete experiment.
 If code is appropriate, feature_code is a complete Python module defining
 build_features(frame): return a new feature DataFrame with the same index and row
 count. It receives FEATURES ONLY, no target, validation labels or file paths. Use
@@ -74,7 +81,7 @@ class QwenPlanner:
                 raise LLMError("Qwen configuration is missing or invalid; check environment settings") from None
         return self._client
 
-    def usage(self) -> Dict[str, int]:
+    def usage(self) -> Dict[str, Any]:
         return self._client.usage() if self._client else {
             "requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "usage_responses": 0}
 

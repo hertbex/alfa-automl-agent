@@ -1,0 +1,117 @@
+"""Local real-data training with Qwen-guided experiments. No upload packaging."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+
+from .client import QwenConfig
+from .contracts import ResearchLimits, TaskSpec
+from .controller import ResearchController
+from .journal import atomic_json
+from .planner import QwenPlanner
+from .preflight import write_config
+from .submission import PredictionRule, SubmissionPublisher, SubmissionSchema, inspect_submission
+from .tabular import BOUNDS, DEFAULT_PARAMETERS, CatBoostRunner, DataError, load_frames, prepare_data
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--task-type", choices=("regression", "classification"), required=True)
+    parser.add_argument("--seconds", type=float, default=1800)
+    parser.add_argument("--max-experiments", type=int, default=5)
+    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--memory-gb", type=float, default=32)
+    parser.add_argument("--group-column")
+    parser.add_argument("--time-column")
+    parser.add_argument("--output", type=Path, default=Path(".runs/local"))
+    parser.add_argument("--task-description", type=Path)
+    parser.add_argument("--baseline-from", type=Path, help="Opt-in local cache from an identical completed baseline experiment")
+    args = parser.parse_args(argv)
+    if (not math.isfinite(args.seconds) or not 120 <= args.seconds <= 10800
+            or not 1 <= args.max_experiments <= 30 or not 1 <= args.threads <= 8
+            or not math.isfinite(args.memory_gb) or not 1 <= args.memory_gb <= 32):
+        parser.error("Use 120..10800 seconds, 1..30 experiments, 1..8 threads and 1..32 GiB")
+    # Missing provider configuration fails explicitly before any model research.
+    QwenConfig.from_env()
+    # Multiclass audit fitting is substantially slower than numeric regression.
+    reserve = (min(900., max(60., args.seconds * .30)) if args.task_type == "classification"
+               else min(180., max(45., args.seconds * .15)))
+    started = time.monotonic()
+    run = args.output.resolve() / (args.task_type + "-" + uuid.uuid4().hex[:12])
+    run.mkdir(parents=True)
+    config_path = run / "data-config.json"
+    print("REAL RUN", run, flush=True)
+    config = prepare_data(args.data, args.target, args.task_type, config_path,
+        group_column=args.group_column, time_column=args.time_column)
+    metric = "RMSE" if args.task_type == "regression" else "Macro F1"
+    directions = "minimize" if args.task_type == "regression" else "maximize"
+    task = TaskSpec(args.data.resolve().name + "-" + args.task_type, args.task_type, args.target,
+        metric, directions, config["validation_id"], ("catboost",),
+        description=args.task_description.read_text() if args.task_description else
+            "Train CatBoost from scratch on this task. Choose parameters grounded in diagnostics. "
+            "All scores are measured on a fixed development split. A separate audit set is not used for selection.",
+        feature_summary=config["feature_summary"], constraints={"max_threads": args.threads,
+            "max_experiment_seconds": min(900., args.seconds - reserve),
+            "memory_gb": args.memory_gb, "feature_code_supported": False,
+            "baseline_algorithm": "catboost", "baseline_parameters": dict(DEFAULT_PARAMETERS),
+            "required_parameters": ["iterations", "depth", "learning_rate", "l2_leaf_reg"],
+            "parameter_bounds": {name: {"min": low, "max": high, "type": kind.__name__}
+                                 for name, (low, high, kind) in BOUNDS.items()},
+            "optional_parameters": {"add_missing_count": "boolean", "log_target":
+                "regression only, nonnegative target", "auto_class_weights": "classification: null, Balanced or SqrtBalanced"}})
+    _, _, _, _, y, _ = load_frames(config)
+    rule = PredictionRule("number") if args.task_type == "regression" else PredictionRule("label", tuple(sorted(y.unique())))
+    schema = SubmissionSchema.from_sample(args.data / "sample_submission.csv",
+        id_columns=tuple(c for c in __import__("pandas").read_csv(args.data / "sample_submission.csv", nrows=0).columns
+                         if c != args.target), rules={args.target: rule})
+    write_config(schema, task.task_id, run / "preflight-config.json")
+    runner = CatBoostRunner(config_path, run / "experiments", threads=args.threads, memory_gb=args.memory_gb,
+                           baseline_from=args.baseline_from)
+    publisher = SubmissionPublisher(task, schema, artifacts_root=runner.artifacts_root,
+                                    output_path=run / "submission.csv")
+    remaining = args.seconds - (time.monotonic() - started)
+    if remaining <= reserve:
+        raise DataError("Loading and validation consumed the available training time")
+    limits = ResearchLimits(total_seconds=remaining, reserve_seconds=reserve,
+        max_experiment_seconds=min(900., remaining - reserve), max_experiments=args.max_experiments)
+    publications = []
+    def accept(spec, result):
+        receipt = publisher(spec, result)
+        runner.champion_score = result.score
+        publications.append(asdict(receipt))
+        try:
+            print("ACCEPTED", spec.experiment_id, metric, result.score,
+                  "seconds", round(result.duration_s, 2), flush=True)
+        except BrokenPipeError:
+            pass
+    summary = ResearchController(QwenPlanner.from_env(), runner, run_directory=run / "journals",
+                                limits=limits, on_accept=accept).run(task)
+    final = {"source": "real_training", "task": asdict(task), "research": asdict(summary),
+             "audit": None, "submission_check": None, "elapsed_s": None}
+    if summary.best_result is not None:
+        final["submission_check"] = asdict(inspect_submission(schema, run / "submission.csv"))
+        audit_budget = args.seconds - (time.monotonic() - started) - 5
+        if audit_budget > 10:
+            print("AUDIT: checking the selected configuration on previously unused rows", flush=True)
+            final["audit"] = runner.audit(summary.best_spec, summary.best_result, timeout_s=audit_budget)
+        else:
+            final["audit"] = {"status": "not_run", "reason": "insufficient_remaining_time"}
+    final["elapsed_s"] = round(time.monotonic() - started, 3)
+    atomic_json(run / "publications.json", publications)
+    atomic_json(run / "result.json", final)
+    print("FINISHED", summary.reason, "best", summary.best_result.score if summary.best_result else None,
+          "audit", final["audit"].get("score") if final["audit"] else None, flush=True)
+    print("RESULT", run / "result.json", flush=True)
+    return 0 if summary.best_result is not None else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
