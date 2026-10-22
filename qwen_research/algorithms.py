@@ -609,7 +609,15 @@ class TabularBundle:
         self.log_target = log_target
         self.add_missing_count = add_missing_count
 
-    def predict(self, frame):
+    @property
+    def classes_(self):
+        return self.classes
+
+    def predict_proba(self, frame, **kwargs):
+        return predict_proba_family(self.algorithm, self.model,
+                                   self.prep.transform(frame[self.feature_columns]))[0]
+
+    def predict(self, frame, **kwargs):
         matrix = self.prep.transform(frame[self.feature_columns])
         return predict_family(self.algorithm, self.task_type, self.model, matrix)
 

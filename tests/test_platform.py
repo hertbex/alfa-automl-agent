@@ -53,6 +53,19 @@ class PlatformContractTests(unittest.TestCase):
             task=self.fixture(Path(d),extra='`../train.csv`')
             with self.assertRaises(DataError):discover_task(task)
 
+    def test_dictionary_is_discovered_without_dataset_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); task=self.fixture(root)
+            (root/'supplied/participants/data_dictionary.csv').write_text('feature,dtype,unit\nfeature,numeric,kg\n')
+            spec=discover_task(task)
+            self.assertEqual(spec['dictionary_summary']['entries'][0]['unit'],'kg')
+            self.assertIn('data_dictionary.csv',spec['files'])
+
+    def test_dictionary_escape_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            task=self.fixture(Path(d),extra='`../data_dictionary.csv`')
+            with self.assertRaises(DataError):discover_task(task)
+
     def test_ambiguous_target_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             task=self.fixture(Path(d))

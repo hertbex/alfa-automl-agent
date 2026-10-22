@@ -41,9 +41,16 @@ def read_status(directory):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True)
+    parser.add_argument('--summary', action='store_true', help='Concise measured run overview')
+    parser.add_argument('--write-summary', action='store_true', help='Save run-summary.json and run-summary.md')
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(read_status(args.run), ensure_ascii=False, indent=2))
+        if args.summary or args.write_summary:
+            from .run_summary import summarize_run, write_summary, render_summary
+            summary = write_summary(args.run) if args.write_summary else summarize_run(args.run)
+            print(render_summary(summary) if args.summary else json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(read_status(args.run), ensure_ascii=False, indent=2))
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Cannot read run: {exc}\n")
     return 0

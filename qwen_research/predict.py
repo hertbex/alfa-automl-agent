@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .submission import PredictionRule, SubmissionSchema, inspect_submission
 from .tabular import DataError
+from .metrics import fill_predictions, submission_schema
 
 
 def predict_saved(model_directory, test_path, sample_path, output_path, *, threads=8,
@@ -28,9 +29,9 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
     if metadata.get("target", target) != target or metadata.get("task_type", task_type) != task_type:
         raise DataError("Target/task type conflict with model metadata")
     sample = pd.read_csv(sample_path, dtype=str, keep_default_na=False)
-    if target not in sample or len(sample.columns) < 2:
+    if len(sample.columns) < 2:
         raise DataError("Template needs target and ID columns")
-    ids = [c for c in sample if c != target]
+    ids = metadata.get("id_columns", [c for c in sample if c != target])
     frame = pd.read_csv(test_path, dtype={c: str for c in ids})
     if any(c not in frame for c in ids) or not sample[ids].equals(frame[ids]):
         raise DataError("Test IDs and order must match the template")

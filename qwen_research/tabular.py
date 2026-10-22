@@ -76,9 +76,9 @@ def load_frames(config):
     root = Path(config["data_directory"])
     sample = pd.read_csv(root / "sample_submission.csv", dtype=str, keep_default_na=False)
     target = config["target"]
-    if target not in sample or len(sample.columns) < 2:
-        raise DataError("Template must contain the target and at least one ID column")
-    ids = [c for c in sample.columns if c != target]
+    ids = config.get('id_columns', [c for c in sample.columns if c != target])
+    if not ids or len(sample.columns) < 2 or any(c not in sample for c in ids):
+        raise DataError("Template must contain ID and prediction columns")
     dtypes = {c: str for c in ids}
     if config["task_type"] == "classification":
         dtypes[target] = str
@@ -116,7 +116,8 @@ def load_frames(config):
 
 
 def prepare_data(data_directory, target, task_type, destination, *, seed=42,
-                 audit_fraction=0.15, group_column=None, time_column=None):
+                 audit_fraction=0.15, group_column=None, time_column=None,
+                 metric=None, contract=None, positive_class=None):
     import numpy as np
     import pandas as pd
     from sklearn.model_selection import GroupShuffleSplit, train_test_split
@@ -127,7 +128,24 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
     config = {"data_directory": str(Path(data_directory).resolve()), "target": target,
               "task_type": task_type, "seed": seed,
               "exclude_features": [c for c in (group_column, time_column) if c]}
+    metric = metric or ('RMSE' if task_type == 'regression' else 'Macro F1')
+    if metric not in METRICS or METRICS[metric][0] != task_type:
+        raise DataError('Metric conflicts with task type')
+    raw_sample = pd.read_csv(Path(data_directory)/'sample_submission.csv', nrows=0)
+    raw_test = pd.read_csv(Path(data_directory)/'test.csv', nrows=0)
+    classes = (pd.read_csv(Path(data_directory)/'train.csv', usecols=[target], dtype=str)[target].dropna().unique()
+               if METRICS[metric][2] == 'probability' else ())
+    if positive_class is None and contract:
+        mapping = contract.get('probability_columns', {})
+        if len(mapping) == 1:
+            positive_class = next(iter(mapping.values()))
+    trusted = output_contract(list(raw_sample), list(raw_test), target, task_type, metric, classes, positive_class)
+    if contract and any(contract.get(k) != trusted[k] for k in trusted):
+        raise DataError('Output contract conflicts with supplied files')
+    config.update(trusted)
     train, sample, x, _, y, cat = load_frames(config)
+    if task_type == 'classification' and y.value_counts().min() < 3:
+        raise DataError('Rare class has fewer than 3 rows: cannot preserve every class across fit/validation/audit; no classes are dropped')
     index = np.arange(len(train))
     if time_column:
         if time_column not in train:
@@ -188,6 +206,7 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
         "fit": fit.tolist(), "valid": valid.tolist(), "audit": audit.tolist(),
         "oof_folds": fold_info["folds"] if fold_info else None,
         "target": target, "task_type": task_type,
+        "metric": metric, "output_contract": trusted,
         "excluded": config["exclude_features"]}, sort_keys=True).encode()).hexdigest()
     summary = {"train_rows": len(train), "test_rows": len(sample), "features": len(x.columns),
         "categorical_columns": cat, "numeric_columns": [c for c in x if c not in cat],
@@ -199,6 +218,9 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
     else:
         summary["target_summary_development_only"] = {"class_counts": {
             str(k): int(v) for k, v in y.iloc[development].value_counts().items()}}
+    dictionary = Path(data_directory)/'data_dictionary.csv'
+    if dictionary.is_file():
+        summary['data_dictionary'] = read_dictionary(dictionary, set(train.columns))
     config["feature_summary"] = summary
     config["data_fingerprint"] = data_fingerprint(data_directory)
     atomic_json(Path(destination), config)
@@ -284,6 +306,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         import numpy as np
         config = json.loads(Path(config_path).read_text(encoding="utf-8"))
         kind = config["task_type"]
+        metric = config.get('metric', 'RMSE' if kind == 'regression' else 'Macro F1')
         parameters = validated_algorithm_parameters(algorithm, parameters, kind)
         effective_parameters = dict(parameters)
         atomic_json(directory / "progress.json", {"stage": "loading_real_data", "elapsed_s": time.monotonic() - started})
@@ -316,7 +339,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             parameters.update(thread_count=threads, random_seed=config["seed"],
                               allow_writing_files=False, verbose=False)
             if kind == "regression":
-                parameters["loss_function"] = "RMSE"
+                parameters["loss_function"] = "MAE" if metric == "MAE" else "RMSE"
             else:
                 parameters["loss_function"] = "Logloss" if y.nunique() == 2 else "MultiClass"
                 if optimize_macro_f1:
