@@ -1,0 +1,127 @@
+"""Predict with a locally trained CatBoost model; no API call or training."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import tempfile
+from pathlib import Path
+
+from .submission import PredictionRule, SubmissionSchema, inspect_submission
+from .tabular import DataError
+
+
+def predict_saved(model_directory, test_path, sample_path, output_path, *, threads=8,
+                  target=None, task_type=None):
+    import numpy as np
+    import pandas as pd
+    from catboost import CatBoostClassifier, CatBoostRegressor
+
+    if not 1 <= threads <= 8:
+        raise DataError("Use 1..8 threads")
+    directory = Path(model_directory).resolve()
+    metadata = json.loads((directory / "model-metadata.json").read_text())
+    target = target or metadata.get("target")
+    task_type = task_type or metadata.get("task_type")
+    if not target or task_type not in ("regression", "classification"):
+        raise DataError("Model metadata needs target/task_type, or pass them explicitly")
+    if metadata.get("target", target) != target or metadata.get("task_type", task_type) != task_type:
+        raise DataError("Target/task type conflict with model metadata")
+    sample = pd.read_csv(sample_path, dtype=str, keep_default_na=False)
+    if target not in sample or len(sample.columns) < 2:
+        raise DataError("Template needs target and ID columns")
+    ids = [c for c in sample if c != target]
+    frame = pd.read_csv(test_path, dtype={c: str for c in ids})
+    if any(c not in frame for c in ids) or not sample[ids].equals(frame[ids]):
+        raise DataError("Test IDs and order must match the template")
+    columns = metadata["feature_columns"]
+    generated = "__automl_missing_count"
+    raw_columns = [c for c in columns if c != generated] if metadata["add_missing_count"] else columns
+    if set(raw_columns) - set(frame):
+        raise DataError("Test data is missing trained feature columns")
+    x = frame[raw_columns].copy()
+    cats = metadata["categorical_columns"]
+    for column in raw_columns:
+        if column in cats:
+            x[column] = x[column].fillna("__MISSING__").astype(str)
+        else:
+            x[column] = pd.to_numeric(x[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    if metadata["add_missing_count"]:
+        x[generated] = x.isna().sum(axis=1)
+    x = x[columns]
+    model = (CatBoostRegressor if task_type == "regression" else CatBoostClassifier)()
+    model.load_model(str(directory / "model.cbm"))
+    if list(model.feature_names_) != columns:
+        raise DataError("Model feature names conflict with metadata")
+    predictions = model.predict(x, thread_count=threads).reshape(-1)
+    if metadata.get("log_target"):
+        if task_type != "regression":
+            raise DataError("log_target is only valid for regression")
+        predictions = np.expm1(predictions)
+    if task_type == "classification":
+        predictions = predictions.astype(str)
+    sample[target] = predictions
+    rule = PredictionRule("number") if task_type == "regression" else PredictionRule(
+        "label", tuple(str(c) for c in model.classes_))
+    schema = SubmissionSchema.from_sample(sample_path, id_columns=tuple(ids), rules={target: rule})
+    output = Path(output_path).resolve()
+    if output.suffix.lower() != ".csv":
+        raise DataError("Prediction output must be a .csv file")
+    if output in {Path(test_path).resolve(), Path(sample_path).resolve(), Path(test_path).resolve().parent / "train.csv", directory / "model.cbm",
+                  directory / "model-metadata.json"}:
+        raise DataError("Output must not overwrite input data or model files")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".prediction-", suffix=".csv", dir=output.parent)
+    os.close(descriptor)
+    try:
+        sample.to_csv(temporary, index=False)
+        checked = inspect_submission(schema, Path(temporary))
+        os.replace(temporary, output)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return {"source": "saved_real_catboost_model", "output": str(output),
+            "rows": len(sample), "api_requests": 0, "validation_id": metadata["validation_id"]}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--model-directory", type=Path)
+    source.add_argument("--run", type=Path, help="Use the saved champion and data paths from a real run")
+    parser.add_argument("--test", type=Path)
+    parser.add_argument("--sample", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--target")
+    parser.add_argument("--task-type", choices=("regression", "classification"))
+    args = parser.parse_args(argv)
+    try:
+        if args.run:
+            config = json.loads((args.run / "data-config.json").read_text())
+            final = args.run / "result.json"
+            if final.exists():
+                best = json.loads(final.read_text())["research"]["best_result"]
+            else:
+                champions = list((args.run / "journals").rglob("champion.json"))
+                if not champions:
+                    raise DataError("This run has no saved champion yet")
+                best = json.loads(champions[0].read_text())["result"]
+            if not best:
+                raise DataError("This run has no successful model")
+            args.model_directory = Path(best["artifacts"]["model"]).parent
+            args.test = args.test or Path(config["data_directory"]) / "test.csv"
+            args.sample = args.sample or Path(config["data_directory"]) / "sample_submission.csv"
+            args.target = args.target or config["target"]
+            args.task_type = args.task_type or config["task_type"]
+        if not args.test or not args.sample:
+            raise DataError("Pass --test and --sample, or use --run")
+        result = predict_saved(args.model_directory, args.test, args.sample, args.output,
+            threads=args.threads, target=args.target, task_type=args.task_type)
+    except (DataError, ValueError, OSError) as exc:
+        parser.exit(1, f"Prediction failed: {type(exc).__name__}: {exc}\n")
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

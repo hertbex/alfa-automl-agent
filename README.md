@@ -1,2 +1,44 @@
-# alfa-automl-agent
-Автономный AI-агент для решения ML-задач — Альфа Хак AutoML. Qwen3.8-27B, AutoResearch, 8 CPU / 32 GB, до 3 часов на задачу.
+# alfa-automl-agent · Qwen + CatBoost
+
+Локальный цикл уже работает: настоящий Qwen3.8-27B предлагает гипотезы,
+CatBoost обучается с нуля, реальные метрики возвращаются модели, лучшие прогнозы
+и обученная модель сохраняются. Подставных ответов и метрик в запуске нет.
+
+**Начать с [LOCAL_RUN.md](LOCAL_RUN.md)** — запуск обучения и сохранённой модели.
+[API.md](API.md) — подключение предоставленного прокси.
+
+Проверено на настоящих открытых данных из кейса: регрессия и классификация.
+Результаты и границы проверки: [VALIDATION.md](VALIDATION.md).
+Упаковка и отправка решения сейчас не выполняются по просьбе пользователя.
+
+- [ROLE4.md](ROLE4.md) — контракты для интеграции с командой.
+- [DASHBOARD.md](DASHBOARD.md) — просмотр журнала фактического запуска.
+- [REPORT.md](REPORT.md) — история сессий.
+- [SUBMISSION.md](SUBMISSION.md), [PREFLIGHT.md](PREFLIGHT.md) — ранее созданные проверки CSV.
+
+Изолированные фикстуры находятся только в tests/. Их успех не считается
+подтверждением API или качества обучения.
+
+## Начать работу после клонирования GitHub
+
+```bash
+git clone https://github.com/n1kktar/alfa-automl-agent.git
+cd alfa-automl-agent
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.local.txt
+```
+
+Задайте OPENAI_API_KEY и OPENAI_BASE_URL в своём окружении по [API.md](API.md).
+Ключа в репозитории нет. Скачайте официальные train/test/sample по
+[DATA_SOURCES.md](DATA_SOURCES.md) в work/data/regression или work/data/classification.
+
+```bash
+python run_local.py train --data work/data/regression --target site_eui \
+  --task-type regression --seconds 1800 --max-experiments 10 --threads 8
+```
+
+В GitHub qwen_research, tests и requirements.local.txt лежат в корне репозитория.
+Локальные пути предыдущей машины в историческом отчёте не требуется создавать.
+Обученные бинарные модели и исходные CSV остаются локальными артефактами;
+каждый участник может воспроизвести обучение. Сдача на платформу отдельно.
