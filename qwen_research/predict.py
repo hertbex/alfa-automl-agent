@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .submission import PredictionRule, SubmissionSchema, inspect_submission
 from .tabular import DataError
+from .metrics import fill_predictions, submission_schema
 
 
 def predict_saved(model_directory, test_path, sample_path, output_path, *, threads=8,
@@ -28,9 +29,9 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
     if metadata.get("target", target) != target or metadata.get("task_type", task_type) != task_type:
         raise DataError("Target/task type conflict with model metadata")
     sample = pd.read_csv(sample_path, dtype=str, keep_default_na=False)
-    if target not in sample or len(sample.columns) < 2:
+    if len(sample.columns) < 2:
         raise DataError("Template needs target and ID columns")
-    ids = [c for c in sample if c != target]
+    ids = metadata.get("id_columns", [c for c in sample if c != target])
     frame = pd.read_csv(test_path, dtype={c: str for c in ids})
     if any(c not in frame for c in ids) or not sample[ids].equals(frame[ids]):
         raise DataError("Test IDs and order must match the template")
@@ -56,7 +57,6 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         model.load_model(str(model_file))
         if list(model.feature_names_) != columns:
             raise DataError("Model feature names conflict with metadata")
-        predictions = model.predict(x, thread_count=threads).reshape(-1)
         classes = [str(value) for value in model.classes_] if task_type == "classification" else None
         source = "saved_real_catboost_model"
     else:
@@ -66,21 +66,12 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         if (not hasattr(bundle, "predict") or getattr(bundle, "algorithm", None) != algorithm
                 or bundle.task_type != task_type or list(bundle.feature_columns) != columns):
             raise DataError("Saved model bundle conflicts with metadata")
-        predictions = bundle.predict(x).reshape(-1)
         classes = bundle.classes
         source = "saved_real_model_" + algorithm
-    if metadata.get("log_target"):
-        if task_type != "regression":
-            raise DataError("log_target is only valid for regression")
-        predictions = np.expm1(predictions)
-    if task_type == "classification":
-        if not classes:
-            raise DataError("Classification metadata needs the trained class list")
-        predictions = predictions.astype(str)
-    sample[target] = predictions
-    rule = PredictionRule("number") if task_type == "regression" else PredictionRule(
-        "label", tuple(str(c) for c in classes))
-    schema = SubmissionSchema.from_sample(sample_path, id_columns=tuple(ids), rules={target: rule})
+    effective = dict(metadata, target=target, task_type=task_type, id_columns=ids)
+    estimator = model if algorithm == "catboost" else bundle
+    sample = fill_predictions(sample, estimator, x, effective, threads=threads)
+    schema = submission_schema(sample_path, effective, classes or ())
     output = Path(output_path).resolve()
     if output.suffix.lower() != ".csv":
         raise DataError("Prediction output must be a .csv file")

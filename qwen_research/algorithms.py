@@ -559,6 +559,27 @@ def predict_family(algorithm, kind, model, matrix):
     return np.asarray(prediction, dtype="float64").reshape(-1)
 
 
+def predict_proba_family(algorithm, model, matrix):
+    """Return probabilities and their declared class order for every family."""
+    import numpy as np
+    if algorithm == 'mlp_torch':
+        import torch
+        network = _MLP.build(model['config'])
+        network.load_state_dict(model['state'])
+        network.eval()
+        outputs = []
+        with torch.no_grad():
+            features = torch.as_tensor(np.array(matrix, dtype='float32'))
+            for start in range(0, len(features), 4096):
+                outputs.append(torch.softmax(network(features[start:start+4096]), dim=1).numpy())
+        return np.concatenate(outputs), [str(c) for c in model['classes']]
+    probabilities = model.predict_proba(matrix)
+    classes = getattr(model, 'automl_classes_', None)
+    if classes is None:
+        classes = model.classes_
+    return probabilities, [str(c) for c in classes]
+
+
 class TabularBundle:
     """Saved non-CatBoost model: preprocessing plus the fitted estimator."""
 
@@ -574,7 +595,15 @@ class TabularBundle:
         self.log_target = log_target
         self.add_missing_count = add_missing_count
 
-    def predict(self, frame):
+    @property
+    def classes_(self):
+        return self.classes
+
+    def predict_proba(self, frame, **kwargs):
+        return predict_proba_family(self.algorithm, self.model,
+                                   self.prep.transform(frame[self.feature_columns]))[0]
+
+    def predict(self, frame, **kwargs):
         matrix = self.prep.transform(frame[self.feature_columns])
         return predict_family(self.algorithm, self.task_type, self.model, matrix)
 

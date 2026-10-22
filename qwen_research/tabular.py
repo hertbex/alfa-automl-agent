@@ -11,9 +11,11 @@ from pathlib import Path
 
 from .contracts import ExperimentResult
 from .journal import Redactor, atomic_json
+from .metrics import METRICS, output_contract, score_metric, fill_predictions, fill_probability_columns
+from .dictionary import read_dictionary
 from .algorithms import (CATBOOST as CATBOOST_ALGORITHM, FAMILIES as ALGORITHM_FAMILIES,
                          AlgorithmError, available_algorithms, prepare_and_fit,
-                         predict_family, save_model_bundle,
+                         predict_family, predict_proba_family, save_model_bundle,
                          validate_parameters as validate_family_parameters)
 
 
@@ -56,9 +58,9 @@ def load_frames(config):
     root = Path(config["data_directory"])
     sample = pd.read_csv(root / "sample_submission.csv", dtype=str, keep_default_na=False)
     target = config["target"]
-    if target not in sample or len(sample.columns) < 2:
-        raise DataError("Template must contain the target and at least one ID column")
-    ids = [c for c in sample.columns if c != target]
+    ids = config.get('id_columns', [c for c in sample.columns if c != target])
+    if not ids or len(sample.columns) < 2 or any(c not in sample for c in ids):
+        raise DataError("Template must contain ID and prediction columns")
     dtypes = {c: str for c in ids}
     if config["task_type"] == "classification":
         dtypes[target] = str
@@ -96,7 +98,8 @@ def load_frames(config):
 
 
 def prepare_data(data_directory, target, task_type, destination, *, seed=42,
-                 audit_fraction=0.15, group_column=None, time_column=None):
+                 audit_fraction=0.15, group_column=None, time_column=None,
+                 metric=None, contract=None, positive_class=None):
     import numpy as np
     import pandas as pd
     from sklearn.model_selection import GroupShuffleSplit, train_test_split
@@ -107,7 +110,24 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
     config = {"data_directory": str(Path(data_directory).resolve()), "target": target,
               "task_type": task_type, "seed": seed,
               "exclude_features": [c for c in (group_column, time_column) if c]}
+    metric = metric or ('RMSE' if task_type == 'regression' else 'Macro F1')
+    if metric not in METRICS or METRICS[metric][0] != task_type:
+        raise DataError('Metric conflicts with task type')
+    raw_sample = pd.read_csv(Path(data_directory)/'sample_submission.csv', nrows=0)
+    raw_test = pd.read_csv(Path(data_directory)/'test.csv', nrows=0)
+    classes = (pd.read_csv(Path(data_directory)/'train.csv', usecols=[target], dtype=str)[target].dropna().unique()
+               if METRICS[metric][2] == 'probability' else ())
+    if positive_class is None and contract:
+        mapping = contract.get('probability_columns', {})
+        if len(mapping) == 1:
+            positive_class = next(iter(mapping.values()))
+    trusted = output_contract(list(raw_sample), list(raw_test), target, task_type, metric, classes, positive_class)
+    if contract and any(contract.get(k) != trusted[k] for k in trusted):
+        raise DataError('Output contract conflicts with supplied files')
+    config.update(trusted)
     train, sample, x, _, y, cat = load_frames(config)
+    if task_type == 'classification' and y.value_counts().min() < 3:
+        raise DataError('Rare class has fewer than 3 rows: cannot preserve every class across fit/validation/audit; no classes are dropped')
     index = np.arange(len(train))
     if time_column:
         if time_column not in train:
@@ -156,6 +176,7 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
     config["validation_id"] = hashlib.sha256(json.dumps({"train_sha256": source_hash,
         "fit": fit.tolist(), "valid": valid.tolist(), "audit": audit.tolist(),
         "target": target, "task_type": task_type,
+        "metric": metric, "output_contract": trusted,
         "excluded": config["exclude_features"]}, sort_keys=True).encode()).hexdigest()
     development = np.concatenate([fit, valid])
     summary = {"train_rows": len(train), "test_rows": len(sample), "features": len(x.columns),
@@ -168,6 +189,9 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
     else:
         summary["target_summary_development_only"] = {"class_counts": {
             str(k): int(v) for k, v in y.iloc[development].value_counts().items()}}
+    dictionary = Path(data_directory)/'data_dictionary.csv'
+    if dictionary.is_file():
+        summary['data_dictionary'] = read_dictionary(dictionary, set(train.columns))
     config["feature_summary"] = summary
     config["data_fingerprint"] = data_fingerprint(data_directory)
     atomic_json(Path(destination), config)
@@ -175,9 +199,7 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
 
 
 def _score(kind, truth, prediction):
-    from sklearn.metrics import mean_squared_error, f1_score
-    return float(math.sqrt(mean_squared_error(truth, prediction))) if kind == "regression" else float(
-        f1_score(truth, prediction, average="macro", zero_division=0))
+    return score_metric('RMSE' if kind == 'regression' else 'Macro F1', truth, prediction)
 
 
 def _worker(config_path, directory, algorithm, parameters, threads, mode="research",
@@ -194,6 +216,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         import numpy as np
         config = json.loads(Path(config_path).read_text())
         kind = config["task_type"]
+        metric = config.get('metric', 'RMSE' if kind == 'regression' else 'Macro F1')
         parameters = validated_algorithm_parameters(algorithm, parameters, kind)
         effective_parameters = dict(parameters)
         atomic_json(directory / "progress.json", {"stage": "loading_real_data", "elapsed_s": time.monotonic() - started})
@@ -221,10 +244,10 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             parameters.update(thread_count=threads, random_seed=config["seed"],
                               allow_writing_files=False, verbose=False)
             if kind == "regression":
-                parameters["loss_function"] = "RMSE"
+                parameters["loss_function"] = "MAE" if metric == "MAE" else "RMSE"
             else:
                 parameters["loss_function"] = "Logloss" if y.nunique() == 2 else "MultiClass"
-                if config.get("optimize_macro_f1"):
+                if metric == "Macro F1" and config.get("optimize_macro_f1"): 
                     parameters["eval_metric"] = "TotalF1:average=Macro;use_weights=false"
             model = constructor(**parameters)
             kwargs = {} if mode == "audit" else {"eval_set": (x.iloc[valid], labels.iloc[valid]),
@@ -250,12 +273,22 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             prediction = np.expm1(prediction)
         if kind == "classification":
             prediction = prediction.astype(str)
-        score = _score(kind, y.iloc[valid], prediction)
+        classes = sorted(y.unique()) if kind == 'classification' else None
+        metric_prediction = prediction
+        if METRICS[metric][2] == 'probability':
+            if algorithm == CATBOOST_ALGORITHM:
+                metric_prediction, classes = model.predict_proba(x.iloc[valid]), [str(c) for c in model.classes_]
+            else:
+                metric_prediction, classes = predict_proba_family(algorithm, model, prep.transform(x.iloc[valid]))
+        score = score_metric(metric, y.iloc[valid], metric_prediction,
+                             classes=classes)
         if not math.isfinite(score):
             raise DataError("Scorer returned a non-finite result")
         diagnostics = {"validation_rows": len(valid), "fit_rows": len(fit),
                        "best_iterations": best_iterations, "source": source,
                        "effective_parameters": effective_parameters, "algorithm": algorithm}
+        diagnostics["metric"] = metric
+        diagnostics["early_stopping_metric"] = parameters.get("eval_metric", parameters.get("loss_function", "family objective"))
         if kind == "classification":
             from sklearn.metrics import accuracy_score, f1_score
             diagnostics.update(accuracy=float(accuracy_score(y.iloc[valid], prediction)),
@@ -266,7 +299,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             diagnostics["rmse_missing_rows"] = _score(kind, y.iloc[valid].to_numpy()[missing], prediction[missing]) if missing.any() else None
             diagnostics["rmse_complete_rows"] = _score(kind, y.iloc[valid].to_numpy()[~missing], prediction[~missing]) if (~missing).any() else None
         artifacts = {}
-        improved = champion_score is None or (score < champion_score if kind == "regression" else score > champion_score)
+        improved = champion_score is None or (score < champion_score if METRICS[metric][1] == 'minimize' else score > champion_score)
         diagnostics["full_refit_performed"] = mode == "research" and improved
         refit_parameters = None
         if mode == "research" and improved:
@@ -292,7 +325,14 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 test_prediction = np.expm1(test_prediction)
             if kind == "classification":
                 test_prediction = test_prediction.astype(str)
-            sample[config["target"]] = test_prediction
+            if config.get('probability_columns'):
+                if algorithm == CATBOOST_ALGORITHM:
+                    sample = fill_predictions(sample, final_model, xt, config)
+                else:
+                    probabilities, class_order = predict_proba_family(algorithm, final_model, prep_full.transform(xt))
+                    fill_probability_columns(sample, probabilities, class_order, config['probability_columns'])
+            else:
+                sample[config["target"]] = test_prediction
             csv_path = directory / "candidate.csv"
             sample.to_csv(csv_path, index=False)
             if algorithm == CATBOOST_ALGORITHM:
@@ -312,6 +352,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 "add_missing_count": add_missing, "feature_columns": list(x.columns),
                 "categorical_columns": cat, "validation_id": config["validation_id"],
                 "best_iterations": best_iterations, "target": config["target"], "task_type": kind,
+                "metric": metric, "id_columns": config['id_columns'],
+                "output_columns": config['output_columns'], "probability_columns": config['probability_columns'],
                 "classes": sorted(y.unique()) if kind == "classification" else None,
                 "data_fingerprint": config.get("data_fingerprint") or data_fingerprint(config["data_directory"])})
             artifacts = {"submission": str(csv_path.resolve()), "model": str(model_path.resolve()),
@@ -349,6 +391,8 @@ class TabularRunner:
         cached = json.loads((source / "worker-result.json").read_text())
         metadata = json.loads((source / "model-metadata.json").read_text())
         config = json.loads(Path(self.config_path).read_text())
+        if config.get('metric', getattr(task, 'metric', 'RMSE' if task.task_type == 'regression' else 'Macro F1')) != ('RMSE' if task.task_type == 'regression' else 'Macro F1'):
+            raise DataError('Cached baseline supports only its original metric')
         if (metadata.get("validation_id") != task.validation_id or cached.get("status") != "succeeded"
                 or metadata.get("task_type") != task.task_type or metadata.get("target") != task.target
                 or cached.get("diagnostics", {}).get("source") != "real_catboost_training"
