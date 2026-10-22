@@ -78,7 +78,9 @@ class SubmissionTests(unittest.TestCase):
                 self.assert_rejected("id,target\n001," + value + "\n002,2\n")
 
     def test_bom_and_quoted_cells_supported(self):
-        self.candidate.write_text('\ufeff"id","target"\r\n"001","1.5"\r\n"002","2"\r\n', encoding="utf-8")
+        # write_bytes keeps the CRLF bytes exact on every platform.
+        self.candidate.write_bytes(
+            '\ufeff"id","target"\r\n"001","1.5"\r\n"002","2"\r\n'.encode("utf-8"))
         self.publisher()(self.spec, self.result)
         self.assertEqual(self.output.read_bytes(), self.candidate.read_bytes())
 
@@ -123,16 +125,24 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), self.candidate.read_bytes())
 
     def test_escape_missing_and_symlink_sources_rejected(self):
+        import os
         outside = self.root / "outside.csv"
         outside.write_bytes(self.previous)
-        symlink = self.artifacts / "link.csv"
-        symlink.symlink_to(self.candidate)
-        for source in ("../outside.csv", str(outside), "missing.csv", str(symlink)):
+        sources = ["../outside.csv", str(outside), "missing.csv"]
+        if hasattr(os, "symlink"):
+            try:
+                symlink = self.artifacts / "link.csv"
+                symlink.symlink_to(self.candidate)
+                sources.append(str(symlink))
+            except OSError:
+                pass  # symlink creation needs privileges on some platforms
+        for source in sources:
             with self.subTest(source=source):
                 with self.assertRaises(SubmissionError):
                     self.publisher()(self.spec, replace(self.result, artifacts={"submission": source}))
                 self.assertEqual(self.output.read_bytes(), self.previous)
 
+    @unittest.skipUnless(hasattr(__import__("os"), "mkfifo"), "POSIX-only named pipes")
     def test_source_cannot_be_a_fifo(self):
         import os
         fifo = self.artifacts / "candidate.fifo"

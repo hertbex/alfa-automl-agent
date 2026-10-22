@@ -50,14 +50,20 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         x[generated] = x.isna().sum(axis=1)
     x = x[columns]
     algorithm = metadata.get("algorithm", "catboost")
+    metric = metadata.get("metric")
+    probabilities = None
     if algorithm == "catboost":
         model_file = directory / "model.cbm"
         model = (CatBoostRegressor if task_type == "regression" else CatBoostClassifier)()
         model.load_model(str(model_file))
         if list(model.feature_names_) != columns:
             raise DataError("Model feature names conflict with metadata")
-        predictions = model.predict(x, thread_count=threads).reshape(-1)
-        classes = [str(value) for value in model.classes_] if task_type == "classification" else None
+        if task_type == "classification" and metric and metadata.get("output_format") == "probability":
+            probabilities = np.asarray(model.predict_proba(x), dtype="float64")
+            classes = [str(value) for value in model.classes_]
+        else:
+            predictions = model.predict(x, thread_count=threads).reshape(-1)
+            classes = [str(value) for value in model.classes_] if task_type == "classification" else None
         source = "saved_real_catboost_model"
     else:
         import joblib
@@ -66,8 +72,11 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         if (not hasattr(bundle, "predict") or getattr(bundle, "algorithm", None) != algorithm
                 or bundle.task_type != task_type or list(bundle.feature_columns) != columns):
             raise DataError("Saved model bundle conflicts with metadata")
-        predictions = bundle.predict(x).reshape(-1)
-        classes = bundle.classes
+        if task_type == "classification" and metric and metadata.get("output_format") == "probability":
+            probabilities, classes = bundle.predict_proba(x)
+        else:
+            predictions = bundle.predict(x).reshape(-1)
+            classes = bundle.classes
         source = "saved_real_model_" + algorithm
     if metadata.get("log_target"):
         if task_type != "regression":
@@ -76,10 +85,18 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
     if task_type == "classification":
         if not classes:
             raise DataError("Classification metadata needs the trained class list")
-        predictions = predictions.astype(str)
+        if probabilities is None:
+            predictions = predictions.astype(str)
+    if probabilities is not None:
+        from .metrics import align_probability_matrix, final_prediction_values
+        probabilities = align_probability_matrix(probabilities, classes, sorted(classes))
+        predictions = final_prediction_values(metric, sorted(classes), probabilities=probabilities)
     sample[target] = predictions
-    rule = PredictionRule("number") if task_type == "regression" else PredictionRule(
-        "label", tuple(str(c) for c in classes))
+    if probabilities is not None:
+        rule = PredictionRule("probability")
+    else:
+        rule = PredictionRule("number") if task_type == "regression" else PredictionRule(
+            "label", tuple(str(c) for c in classes))
     schema = SubmissionSchema.from_sample(sample_path, id_columns=tuple(ids), rules={target: rule})
     output = Path(output_path).resolve()
     if output.suffix.lower() != ".csv":

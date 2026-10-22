@@ -23,7 +23,7 @@ def build(source, requirements, output, *, seconds=10500, experiments=20):
              'requirements.txt':Path(requirements).read_bytes()}
     for path in (Path(source)/'qwen_research').glob('*.py'):
         if path.name=='__init__.py':continue
-        tree=FlatImports().visit(ast.parse(path.read_text()))
+        tree=FlatImports().visit(ast.parse(path.read_text(encoding='utf-8')))
         code=ast.unparse(ast.fix_missing_locations(tree))+'\n'
         compile(code,path.name,'exec')
         members['automl_'+path.name]=code.encode()

@@ -11,14 +11,34 @@ from pathlib import Path
 
 from .contracts import ExperimentResult
 from .journal import Redactor, atomic_json
+from .metrics import (MetricError, align_probability_matrix, compute_metric, final_prediction_values,
+                      improved as metric_improved, metric_requires_probabilities, metric_spec,
+                      output_format, per_class_f1)
 from .algorithms import (CATBOOST as CATBOOST_ALGORITHM, FAMILIES as ALGORITHM_FAMILIES,
                          AlgorithmError, available_algorithms, prepare_and_fit,
-                         predict_family, save_model_bundle,
+                         predict_family, predict_proba_family, save_model_bundle,
                          validate_parameters as validate_family_parameters)
 
 
 class DataError(ValueError):
     pass
+
+
+def default_metric(task_type):
+    """Metric used when a config predates explicit metric recording."""
+    return "RMSE" if task_type == "regression" else "Macro F1"
+
+
+def config_metric(config):
+    """Metric name from a run config; unknown recorded names fail loudly."""
+    name = config.get("metric")
+    if not name:
+        return default_metric(config["task_type"])
+    try:
+        metric_spec(name)
+    except MetricError as exc:
+        raise DataError(str(exc)) from None
+    return name
 
 
 # CatBoost stays the reserved baseline family; its contract is unchanged.
@@ -123,6 +143,7 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
                 or dates.iloc[valid].max() >= dates.iloc[audit].min()):
             raise DataError("Timestamp ties cross split boundaries; choose another time/group scheme")
         strategy = "chronological"
+        fold_groups, fold_order = None, dates.astype("int64").to_numpy()
     else:
         # Keep exact duplicate feature rows together to reduce optimistic leakage.
         if group_column and group_column not in train:
@@ -139,12 +160,16 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
             fit, valid = dev[a], dev[b]
             strategy = "group_column" if group_column else "group_exact_duplicate_features"
         else:
-            stratify = y if task_type == "classification" else None
-            dev, audit = train_test_split(index, test_size=audit_fraction, random_state=seed,
-                                         stratify=stratify)
-            fit, valid = train_test_split(dev, test_size=.2, random_state=seed + 1,
-                stratify=y.iloc[dev] if stratify is not None else None)
+            try:
+                stratify = y if task_type == "classification" else None
+                dev, audit = train_test_split(index, test_size=audit_fraction, random_state=seed,
+                                              stratify=stratify)
+                fit, valid = train_test_split(dev, test_size=.2, random_state=seed + 1,
+                    stratify=y.iloc[dev] if stratify is not None else None)
+            except ValueError as exc:
+                raise DataError(f"Split is not feasible for this data: {exc}") from None
             strategy = "stratified" if stratify is not None else "random"
+        fold_groups, fold_order = (groups if grouped else None), None
     if any(len(a) < 2 for a in (fit, valid, audit)):
         raise DataError("Split is too small")
     if task_type == "classification":
@@ -152,12 +177,18 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
         if any(set(y.iloc[a]) != classes for a in (fit, valid, audit)):
             raise DataError("Every split must contain every class; supply an appropriate group/time split")
     config.update(train_indices=fit.tolist(), valid_indices=valid.tolist(), audit_indices=audit.tolist())
+    development = np.concatenate([fit, valid])
+    # The out-of-fold split is fixed once here; every later experiment and the
+    # final blending reuse these exact rows so model changes cannot reshuffle them.
+    fold_info, fold_reason = build_oof_folds(task_type, development, y, groups=fold_groups,
+                                             order=fold_order, seed=seed)
+    config["oof_folds"] = fold_info or {"available": False, "reason": fold_reason}
     source_hash = file_hash(Path(data_directory) / "train.csv")
     config["validation_id"] = hashlib.sha256(json.dumps({"train_sha256": source_hash,
         "fit": fit.tolist(), "valid": valid.tolist(), "audit": audit.tolist(),
+        "oof_folds": fold_info["folds"] if fold_info else None,
         "target": target, "task_type": task_type,
         "excluded": config["exclude_features"]}, sort_keys=True).encode()).hexdigest()
-    development = np.concatenate([fit, valid])
     summary = {"train_rows": len(train), "test_rows": len(sample), "features": len(x.columns),
         "categorical_columns": cat, "numeric_columns": [c for c in x if c not in cat],
         "missing_fraction": round(float(x.iloc[development].isna().mean().mean()), 6),
@@ -175,9 +206,68 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
 
 
 def _score(kind, truth, prediction):
-    from sklearn.metrics import mean_squared_error, f1_score
-    return float(math.sqrt(mean_squared_error(truth, prediction))) if kind == "regression" else float(
-        f1_score(truth, prediction, average="macro", zero_division=0))
+    """Backwards-compatible scorer for earlier integrations and tests."""
+    return compute_metric(default_metric(kind), truth, prediction)
+
+
+def build_oof_folds(task_type, development_indices, labels, *, groups=None, order=None,
+                    seed=42, k_max=5):
+    """Build the fixed out-of-fold split over development rows; call once per task.
+
+    Classification uses stratified folds when every class fits into every fold,
+    regression uses shuffled KFold. Group or temporal structure replaces random
+    assignment with GroupKFold/TimeSeriesSplit so related rows never leak across
+    folds. Returns (info, reason); info is None when folds are impossible.
+    """
+    import numpy as np
+    dev = np.asarray(list(development_indices), dtype=int)
+    if len(dev) < 4:
+        return None, "development split is too small for fold validation"
+    k = max(2, min(int(k_max), len(dev) // 2))
+    folds = None
+    scheme = ""
+    try:
+        if order is not None:
+            from sklearn.model_selection import TimeSeriesSplit
+            ordered = dev[np.argsort(np.asarray(order)[dev], kind="stable")]
+            k = min(k, len(ordered) - 2)
+            if k < 2:
+                return None, "temporal development split is too small for fold validation"
+            folds = [ordered[test].tolist()
+                     for _, test in TimeSeriesSplit(n_splits=k).split(ordered)]
+            scheme = "chronological"
+        elif groups is not None:
+            from sklearn.model_selection import GroupKFold
+            values = np.asarray([str(value) for value in np.asarray(groups)[dev]])
+            k = min(k, len(set(values.tolist())))
+            if k < 2:
+                return None, "too few groups for fold validation"
+            folds = [dev[test].tolist() for _, test in
+                     GroupKFold(n_splits=k).split(dev.reshape(-1, 1), None, values)]
+            scheme = "group_kfold"
+        elif task_type == "classification":
+            from sklearn.model_selection import KFold, StratifiedKFold
+            counts = labels.iloc[dev].value_counts()
+            stratified_k = min(k, int(counts.min()))
+            if stratified_k >= 2:
+                folds = [dev[test].tolist() for _, test in
+                         StratifiedKFold(n_splits=stratified_k, shuffle=True,
+                                         random_state=seed).split(dev.reshape(-1, 1),
+                                                                  labels.iloc[dev])]
+                scheme = "stratified_kfold"
+            else:
+                folds = [dev[test].tolist() for _, test in
+                         KFold(n_splits=k, shuffle=True, random_state=seed).split(dev)]
+                scheme = "kfold_unstratified"
+        else:
+            from sklearn.model_selection import KFold
+            folds = [dev[test].tolist() for _, test in
+                     KFold(n_splits=k, shuffle=True, random_state=seed).split(dev)]
+            scheme = "kfold"
+    except ValueError as exc:
+        return None, f"fold construction failed: {exc}"
+    rows = sorted(row for fold in folds for row in fold)
+    return {"scheme": scheme, "n_splits": len(folds), "folds": folds, "rows": rows}, ""
 
 
 def _worker(config_path, directory, algorithm, parameters, threads, mode="research",
@@ -215,6 +305,11 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             if algorithm == CATBOOST_ALGORITHM:
                 parameters["iterations"] = int(fixed_iterations)
         labels = np.log1p(y) if log_target else y
+        classes = sorted(y.unique()) if kind == "classification" else None
+        metric_name = config_metric(config)
+        needs_probabilities = (kind == "classification"
+                               and metric_requires_probabilities(metric_name))
+        optimize_macro_f1 = bool(config.get("optimize_macro_f1")) and metric_name == "Macro F1"
         if algorithm == CATBOOST_ALGORITHM:
             from catboost import CatBoostClassifier, CatBoostRegressor
             constructor = CatBoostRegressor if kind == "regression" else CatBoostClassifier
@@ -224,7 +319,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 parameters["loss_function"] = "RMSE"
             else:
                 parameters["loss_function"] = "Logloss" if y.nunique() == 2 else "MultiClass"
-                if config.get("optimize_macro_f1"):
+                if optimize_macro_f1:
                     parameters["eval_metric"] = "TotalF1:average=Macro;use_weights=false"
             model = constructor(**parameters)
             kwargs = {} if mode == "audit" else {"eval_set": (x.iloc[valid], labels.iloc[valid]),
@@ -232,7 +327,14 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             atomic_json(directory / "progress.json", {"stage": "fitting_audit" if mode == "audit" else "fitting_validation",
                                                       "elapsed_s": time.monotonic() - started})
             model.fit(x.iloc[fit], labels.iloc[fit], cat_features=cat, **kwargs)
-            prediction = model.predict(x.iloc[valid]).reshape(-1)
+            if kind == "classification":
+                raw_matrix = np.asarray(model.predict_proba(x.iloc[valid]), dtype="float64")
+                probabilities = align_probability_matrix(
+                    raw_matrix, [str(value) for value in model.classes_], classes)
+                prediction = np.asarray([classes[position] for position in probabilities.argmax(axis=1)])
+            else:
+                prediction = model.predict(x.iloc[valid]).reshape(-1).astype("float64")
+                probabilities = None
             best_iterations = int(model.tree_count_)
             source = "real_catboost_training"
         else:
@@ -243,41 +345,56 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 None if mode == "audit" else x.iloc[valid],
                 None if mode == "audit" else labels.iloc[valid],
                 x, xt, cat, threads=threads, seed=config["seed"],
-                optimize_macro_f1=config.get("optimize_macro_f1"))
-            prediction = predict_family(algorithm, kind, model, prep.transform(x.iloc[valid])).reshape(-1)
+                optimize_macro_f1=optimize_macro_f1)
+            valid_matrix = prep.transform(x.iloc[valid])
+            if kind == "classification":
+                probabilities, model_classes = predict_proba_family(algorithm, kind, model, valid_matrix)
+                probabilities = align_probability_matrix(probabilities, model_classes, classes)
+                prediction = np.asarray([classes[position] for position in probabilities.argmax(axis=1)])
+            else:
+                prediction = predict_family(algorithm, kind, model, valid_matrix).reshape(-1)
+                probabilities = None
             source = "real_" + algorithm + "_training"
-        if log_target:
+        if kind == "regression" and log_target:
             prediction = np.expm1(prediction)
         if kind == "classification":
-            prediction = prediction.astype(str)
-        score = _score(kind, y.iloc[valid], prediction)
-        if not math.isfinite(score):
-            raise DataError("Scorer returned a non-finite result")
+            score = compute_metric(metric_name, y.iloc[valid],
+                                   probabilities if needs_probabilities else prediction,
+                                   classes=classes)
+        else:
+            score = compute_metric(metric_name, y.iloc[valid], prediction)
         diagnostics = {"validation_rows": len(valid), "fit_rows": len(fit),
                        "best_iterations": best_iterations, "source": source,
-                       "effective_parameters": effective_parameters, "algorithm": algorithm}
+                       "effective_parameters": effective_parameters, "algorithm": algorithm,
+                       "metric": metric_name}
         if kind == "classification":
-            from sklearn.metrics import accuracy_score, f1_score
+            from sklearn.metrics import accuracy_score
             diagnostics.update(accuracy=float(accuracy_score(y.iloc[valid], prediction)),
-                per_class_f1={str(label): float(value) for label, value in zip(sorted(y.unique()),
-                    f1_score(y.iloc[valid], prediction, labels=sorted(y.unique()), average=None, zero_division=0))})
+                per_class_f1=per_class_f1(y.iloc[valid], prediction, classes))
         else:
             missing = x.iloc[valid].drop(columns=["__automl_missing_count"], errors="ignore").isna().any(axis=1).to_numpy()
-            diagnostics["rmse_missing_rows"] = _score(kind, y.iloc[valid].to_numpy()[missing], prediction[missing]) if missing.any() else None
-            diagnostics["rmse_complete_rows"] = _score(kind, y.iloc[valid].to_numpy()[~missing], prediction[~missing]) if (~missing).any() else None
+            diagnostics["rmse_missing_rows"] = compute_metric("RMSE", y.iloc[valid].to_numpy()[missing], prediction[missing]) if missing.any() else None
+            diagnostics["rmse_complete_rows"] = compute_metric("RMSE", y.iloc[valid].to_numpy()[~missing], prediction[~missing]) if (~missing).any() else None
         artifacts = {}
-        improved = champion_score is None or (score < champion_score if kind == "regression" else score > champion_score)
+        improved = metric_improved(score, champion_score, metric_name)
         diagnostics["full_refit_performed"] = mode == "research" and improved
         refit_parameters = None
         if mode == "research" and improved:
             atomic_json(directory / "progress.json", {"stage": "refitting_full_train", "validation_score": score,
                                                       "elapsed_s": time.monotonic() - started})
+            test_prediction = None
+            test_probabilities = None
             if algorithm == CATBOOST_ALGORITHM:
                 parameters["iterations"] = best_iterations
                 refit_parameters = dict(parameters)
                 final_model = constructor(**parameters)
                 final_model.fit(x, labels, cat_features=cat)
-                test_prediction = final_model.predict(xt).reshape(-1)
+                if kind == "classification":
+                    raw_matrix = np.asarray(final_model.predict_proba(xt), dtype="float64")
+                    test_probabilities = align_probability_matrix(
+                        raw_matrix, [str(value) for value in final_model.classes_], classes)
+                else:
+                    test_prediction = final_model.predict(xt).reshape(-1).astype("float64")
             else:
                 refit_parameters = dict(parameters)
                 iterations_key = ALGORITHM_FAMILIES[algorithm]["iterations_key"]
@@ -286,13 +403,19 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 prep_full, final_model, _ = prepare_and_fit(
                     algorithm, kind, refit_parameters, x, labels, None, None, x, xt, cat,
                     threads=threads, seed=config["seed"],
-                    optimize_macro_f1=config.get("optimize_macro_f1"))
-                test_prediction = predict_family(algorithm, kind, final_model, prep_full.transform(xt)).reshape(-1)
-            if log_target:
+                    optimize_macro_f1=optimize_macro_f1)
+                full_matrix = prep_full.transform(xt)
+                if kind == "classification":
+                    test_probabilities, model_classes = predict_proba_family(
+                        algorithm, kind, final_model, full_matrix)
+                    test_probabilities = align_probability_matrix(test_probabilities, model_classes, classes)
+                else:
+                    test_prediction = predict_family(algorithm, kind, final_model, full_matrix).reshape(-1)
+            if kind == "regression" and log_target:
                 test_prediction = np.expm1(test_prediction)
-            if kind == "classification":
-                test_prediction = test_prediction.astype(str)
-            sample[config["target"]] = test_prediction
+            sample[config["target"]] = final_prediction_values(
+                metric_name, classes,
+                regression_values=test_prediction, probabilities=test_probabilities)
             csv_path = directory / "candidate.csv"
             sample.to_csv(csv_path, index=False)
             if algorithm == CATBOOST_ALGORITHM:
@@ -302,9 +425,11 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 model_path = directory / "model.joblib"
                 save_model_bundle(model_path, algorithm=algorithm, task_type=kind,
                     prep=prep_full, model=final_model,
-                    classes=sorted(y.unique()) if kind == "classification" else None,
+                    classes=classes if kind == "classification" else None,
                     feature_columns=list(x.columns), categorical_columns=cat,
                     log_target=log_target, add_missing_count=add_missing)
+            submission_format = (output_format(metric_name, len(classes))
+                                 if kind == "classification" else {"kind": "number"})
             metadata = directory / "model-metadata.json"
             atomic_json(metadata, {"algorithm": algorithm, "parameters": dict(refit_parameters),
                 "audit_parameters": dict(refit_parameters),
@@ -312,18 +437,131 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 "add_missing_count": add_missing, "feature_columns": list(x.columns),
                 "categorical_columns": cat, "validation_id": config["validation_id"],
                 "best_iterations": best_iterations, "target": config["target"], "task_type": kind,
-                "classes": sorted(y.unique()) if kind == "classification" else None,
+                "metric": metric_name, "output_format": submission_format["kind"],
+                "probability_class": classes[1] if submission_format["kind"] == "probability" else None,
+                "classes": classes if kind == "classification" else None,
                 "data_fingerprint": config.get("data_fingerprint") or data_fingerprint(config["data_directory"])})
             artifacts = {"submission": str(csv_path.resolve()), "model": str(model_path.resolve()),
                          "metadata": str(metadata.resolve())}
+        # The champion and its submission are recorded before the optional OOF
+        # stage; a timeout during OOF therefore cannot lose a valid submission.
         atomic_json(directory / "worker-result.json", {"status": "succeeded", "score": score,
             "duration_s": time.monotonic() - started, "diagnostics": diagnostics,
             "artifacts": artifacts, "evaluation": "untouched_audit_holdout" if mode == "audit" else "development_validation"})
+        if mode == "research" and improved:
+            _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes,
+                                needs_probabilities, optimize_macro_f1, x, xt, y, labels, cat,
+                                threads, log_target, refit_parameters, artifacts, diagnostics)
+            atomic_json(directory / "worker-result.json", {"status": "succeeded", "score": score,
+                "duration_s": time.monotonic() - started, "diagnostics": diagnostics,
+                "artifacts": artifacts, "evaluation": "development_validation"})
         atomic_json(directory / "progress.json", {"stage": "finished", "elapsed_s": time.monotonic() - started})
     except Exception as exc:
         atomic_json(directory / "worker-result.json", {"status": "failed", "score": None,
             "duration_s": time.monotonic() - started, "diagnostics": {}, "artifacts": {},
             "error": Redactor().clean(f"{type(exc).__name__}: {exc}")[:1500]})
+
+
+def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes,
+                        needs_probabilities, optimize_macro_f1, x, xt, y, labels, cat,
+                        threads, log_target, fold_parameters, artifacts, diagnostics):
+    """Train the fixed OOF folds once for a champion experiment; never fatal.
+
+    Each fold model sees only its own training rows, and its out-of-fold
+    predictions cover exactly the fixed rows recorded in the task config. Saved
+    npz artifacts keep the row order and class order so final blending can
+    verify alignment. Any failure degrades to diagnostics only; the already
+    published champion and submission stay untouched.
+    """
+    import numpy as np
+    info = config.get("oof_folds") or {}
+    folds = info.get("folds") or []
+    try:
+        if len(folds) < 2:
+            raise DataError(info.get("reason") or "the task config records no fixed folds")
+        rows = np.asarray(info.get("rows") or sorted(row for fold in folds for row in fold), dtype=int)
+        if len(set(rows.tolist())) != len(rows):
+            raise DataError("Fixed OOF rows are not unique")
+        position = {int(row): index for index, row in enumerate(rows)}
+        parameters = dict(fold_parameters or {})
+        if algorithm == CATBOOST_ALGORITHM:
+            from catboost import CatBoostClassifier, CatBoostRegressor
+            constructor = CatBoostRegressor if kind == "regression" else CatBoostClassifier
+        else:
+            iterations_key = ALGORITHM_FAMILIES[algorithm]["iterations_key"]
+            if iterations_key and parameters.get(iterations_key) is None:
+                raise DataError("OOF refit needs the recorded iteration count")
+        fold_ids = np.zeros(len(rows), dtype=int)
+        oof = (np.zeros((len(rows), len(classes)), dtype="float64")
+               if kind == "classification" else np.zeros(len(rows), dtype="float64"))
+        test_stack = []
+        fold_scores = []
+        for index, fold in enumerate(folds):
+            fold_positions = [position[int(row)] for row in fold]
+            if not fold_positions:
+                raise DataError("A fixed OOF fold is empty")
+            fold_ids[fold_positions] = index
+            fit_rows = rows[sorted(set(range(len(rows))) - set(fold_positions))]
+            eval_rows = rows[fold_positions]
+            if algorithm == CATBOOST_ALGORITHM:
+                fold_model = constructor(**dict(parameters))
+                fold_model.fit(x.iloc[fit_rows], labels.iloc[fit_rows], cat_features=cat)
+                if kind == "classification":
+                    matrix = align_probability_matrix(
+                        np.asarray(fold_model.predict_proba(x.iloc[eval_rows]), dtype="float64"),
+                        [str(value) for value in fold_model.classes_], classes)
+                    test_matrix = align_probability_matrix(
+                        np.asarray(fold_model.predict_proba(xt), dtype="float64"),
+                        [str(value) for value in fold_model.classes_], classes)
+                else:
+                    matrix = fold_model.predict(x.iloc[eval_rows]).reshape(-1).astype("float64")
+                    test_matrix = fold_model.predict(xt).reshape(-1).astype("float64")
+            else:
+                prep_fold, model_fold, _ = prepare_and_fit(
+                    algorithm, kind, dict(parameters), x.iloc[fit_rows], labels.iloc[fit_rows],
+                    None, None, x, xt, cat, threads=threads, seed=config["seed"],
+                    optimize_macro_f1=optimize_macro_f1)
+                if kind == "classification":
+                    matrix, model_classes = predict_proba_family(
+                        algorithm, kind, model_fold, prep_fold.transform(x.iloc[eval_rows]))
+                    matrix = align_probability_matrix(matrix, model_classes, classes)
+                    test_matrix, test_classes = predict_proba_family(
+                        algorithm, kind, model_fold, prep_fold.transform(xt))
+                    test_matrix = align_probability_matrix(test_matrix, test_classes, classes)
+                else:
+                    matrix = predict_family(algorithm, kind, model_fold,
+                                            prep_fold.transform(x.iloc[eval_rows])).reshape(-1)
+                    test_matrix = predict_family(algorithm, kind, model_fold,
+                                                 prep_fold.transform(xt)).reshape(-1)
+            if kind == "regression" and log_target:
+                matrix = np.expm1(matrix)
+                test_matrix = np.expm1(test_matrix)
+            oof[fold_positions] = matrix
+            test_stack.append(np.asarray(test_matrix, dtype="float64"))
+            if kind == "classification":
+                fold_truth = y.iloc[eval_rows]
+                fold_score = compute_metric(metric_name, fold_truth, matrix if needs_probabilities
+                    else np.asarray([classes[position_] for position_ in matrix.argmax(axis=1)]),
+                    classes=classes)
+            else:
+                fold_score = compute_metric(metric_name, y.iloc[eval_rows], matrix)
+            fold_scores.append(fold_score)
+        test_prediction = np.mean(np.stack(test_stack), axis=0)
+        kind_marker = "probabilities" if kind == "classification" else "values"
+        class_names = np.asarray(classes or [], dtype="U")
+        np.savez_compressed(directory / "oof.npz", rows=rows, fold_ids=fold_ids,
+                            kind=np.asarray([kind_marker]), classes=class_names, prediction=oof)
+        np.savez_compressed(directory / "oof-test.npz", kind=np.asarray([kind_marker]),
+                            classes=class_names, prediction=test_prediction)
+        artifacts["oof"] = str((directory / "oof.npz").resolve())
+        artifacts["oof_test"] = str((directory / "oof-test.npz").resolve())
+        diagnostics["oof"] = {"status": "saved", "scheme": info.get("scheme"),
+            "n_splits": len(folds), "rows": int(len(rows)),
+            "mean_fold_score": float(np.mean(fold_scores)),
+            "fold_scores": [float(value) for value in fold_scores]}
+    except Exception as exc:
+        diagnostics["oof"] = {"status": "failed",
+                              "error": Redactor().clean(f"{type(exc).__name__}: {exc}")[:300]}
 
 
 class TabularRunner:
@@ -417,9 +655,22 @@ class TabularRunner:
         resources = {"peak_rss_bytes": peak_rss if memory_samples else None,
                      "memory_monitor_samples": memory_samples, "threads": self.threads}
         if stopped:
-            result = {"status": "timeout" if stopped == "timeout" else "failed", "score": None,
-                "duration_s": time.monotonic() - started, "error": stopped, "diagnostics": resources, "artifacts": {}}
-            atomic_json(directory / "worker-result.json", result)
+            path = directory / "worker-result.json"
+            recorded = None
+            if path.exists():
+                try:
+                    recorded = json.loads(path.read_text())
+                except ValueError:
+                    recorded = None
+            if recorded and recorded.get("status") == "succeeded":
+                # The worker had already saved the champion and submission before
+                # the deadline; that valid result must survive the stop.
+                result = recorded
+            else:
+                result = {"status": "timeout" if stopped == "timeout" else "failed", "score": None,
+                    "duration_s": time.monotonic() - started, "error": stopped,
+                    "diagnostics": resources, "artifacts": {}}
+            atomic_json(path, result)
             atomic_json(directory / "progress.json", {"stage": stopped, "elapsed_s": result["duration_s"]})
             return result
         path = directory / "worker-result.json"

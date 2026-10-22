@@ -30,10 +30,23 @@ class PlatformContractTests(unittest.TestCase):
             task=self.fixture(Path(d),'Macro F1; supplementary Accuracy and Weighted F1')
             self.assertEqual(discover_task(task)['metric'],'Macro F1')
 
-    def test_unsupported_metric_does_not_silently_become_rmse(self):
+    def test_every_registered_metric_is_detected_with_task_type(self):
+        for metric, kind in (('RMSE','regression'),('root mean squared error','regression'),
+                             ('MAE','regression'),('mean absolute error','regression'),
+                             ('R2','regression'),('R-squared','regression'),
+                             ('Macro F1','classification'),('Weighted F1','classification'),
+                             ('ROC AUC','classification'),('ROC-AUC','classification'),
+                             ('log loss','classification'),('cross-entropy','classification')):
+            with tempfile.TemporaryDirectory() as d:
+                spec=discover_task(self.fixture(Path(d),metric))
+                self.assertEqual(spec['metric'],({'R-squared':'R2','mean absolute error':'MAE',
+                    'root mean squared error':'RMSE','ROC AUC':'ROC-AUC','log loss':'LogLoss',
+                    'cross-entropy':'LogLoss'}.get(metric,metric)),metric)
+                self.assertEqual(spec['task_type'],kind,metric)
+
+    def test_unknown_metric_still_fails_loudly(self):
         with tempfile.TemporaryDirectory() as d:
-            task=self.fixture(Path(d),'log loss')
-            with self.assertRaises(DataError):discover_task(task)
+            with self.assertRaises(DataError):discover_task(self.fixture(Path(d),'accuracy only'))
 
     def test_escape_path_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:

@@ -53,13 +53,12 @@ def discover_task(task_path):
     if target not in sample_columns or len(sample_columns) != 2:
         raise DataError('Currently supported: one ID and one target output column')
     # Read the metric section, not incidental mentions of supplementary metrics.
-    section = re.split(r'(?im)^##\s+(?:формат|output)', text)[0]
-    if re.search(r'(?i)RMSE', section) and not re.search(r'(?i)Macro\s*F1', section):
-        kind, metric = 'regression', 'RMSE'
-    elif re.search(r'(?i)Macro\s*F1|average\s*=\s*[\'"]macro', section):
-        kind, metric = 'classification', 'Macro F1'
-    else:
-        raise DataError('Task metric is unsupported or ambiguous; expected RMSE or Macro F1')
+    from .metrics import MetricError, resolve_metric_from_text
+    try:
+        detected = resolve_metric_from_text(text)
+    except MetricError as exc:
+        raise DataError(str(exc)) from None
+    kind, metric = detected['task_type'], detected['metric']
     # No target names, dataset identities or learned parameters are hardcoded.
     return {'task_file': str(path), 'task_type': kind, 'metric': metric,
             'target': target, 'files': {k:str(v) for k,v in selected.items()},
@@ -94,7 +93,7 @@ def run_task(task_file, seconds, experiments):
     if remaining < 120:
         raise DataError('Not enough time left to train safely')
     code = train(['--data',str(data),'--target',spec['target'],
-        '--task-type',spec['task_type'],'--seconds',str(remaining),
+        '--task-type',spec['task_type'],'--metric',spec['metric'],'--seconds',str(remaining),
         '--max-experiments',str(experiments),'--threads','8',
         '--output',str(workspace/'runs'),'--task-description',str(path),
         '--published-output',str(root/'submission.csv'),'--skip-audit',
