@@ -34,6 +34,9 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, default=Path(".runs/local"))
     parser.add_argument("--task-description", type=Path)
     parser.add_argument("--baseline-from", type=Path, help="Opt-in local cache from an identical completed baseline experiment")
+    parser.add_argument("--published-output", type=Path)
+    parser.add_argument("--skip-audit", action="store_true")
+    parser.add_argument("--adaptive-baseline", action="store_true")
     args = parser.parse_args(argv)
     if (not math.isfinite(args.seconds) or not 120 <= args.seconds <= 10800
             or not 1 <= args.max_experiments <= 30 or not 1 <= args.threads <= 8
@@ -42,7 +45,7 @@ def main(argv=None):
     # Missing provider configuration fails explicitly before any model research.
     QwenConfig.from_env()
     # Multiclass audit fitting is substantially slower than numeric regression.
-    reserve = (min(900., max(60., args.seconds * .30)) if args.task_type == "classification"
+    reserve = 30. if args.skip_audit else (min(900., max(60., args.seconds * .30)) if args.task_type == "classification"
                else min(180., max(45., args.seconds * .15)))
     started = time.monotonic()
     run = args.output.resolve() / (args.task_type + "-" + uuid.uuid4().hex[:12])
@@ -51,6 +54,14 @@ def main(argv=None):
     print("REAL RUN", run, flush=True)
     config = prepare_data(args.data, args.target, args.task_type, config_path,
         group_column=args.group_column, time_column=args.time_column)
+    baseline_parameters = dict(DEFAULT_PARAMETERS)
+    if args.adaptive_baseline and args.task_type == "classification":
+        counts = config["feature_summary"]["target_summary_development_only"]["class_counts"]
+        if max(counts.values()) / min(counts.values()) >= 10:
+            baseline_parameters["auto_class_weights"] = "SqrtBalanced"
+        config["baseline_parameters"] = baseline_parameters
+        config["optimize_macro_f1"] = True
+        atomic_json(config_path, config)
     metric = "RMSE" if args.task_type == "regression" else "Macro F1"
     directions = "minimize" if args.task_type == "regression" else "maximize"
     task = TaskSpec(args.data.resolve().name + "-" + args.task_type, args.task_type, args.target,
@@ -61,7 +72,7 @@ def main(argv=None):
         feature_summary=config["feature_summary"], constraints={"max_threads": args.threads,
             "max_experiment_seconds": min(900., args.seconds - reserve),
             "memory_gb": args.memory_gb, "feature_code_supported": False,
-            "baseline_algorithm": "catboost", "baseline_parameters": dict(DEFAULT_PARAMETERS),
+            "baseline_algorithm": "catboost", "baseline_parameters": baseline_parameters,
             "required_parameters": ["iterations", "depth", "learning_rate", "l2_leaf_reg"],
             "parameter_bounds": {name: {"min": low, "max": high, "type": kind.__name__}
                                  for name, (low, high, kind) in BOUNDS.items()},
@@ -76,7 +87,7 @@ def main(argv=None):
     runner = CatBoostRunner(config_path, run / "experiments", threads=args.threads, memory_gb=args.memory_gb,
                            baseline_from=args.baseline_from)
     publisher = SubmissionPublisher(task, schema, artifacts_root=runner.artifacts_root,
-                                    output_path=run / "submission.csv")
+                                    output_path=args.published_output or run / "submission.csv")
     remaining = args.seconds - (time.monotonic() - started)
     if remaining <= reserve:
         raise DataError("Loading and validation consumed the available training time")
@@ -97,9 +108,11 @@ def main(argv=None):
     final = {"source": "real_training", "task": asdict(task), "research": asdict(summary),
              "audit": None, "submission_check": None, "elapsed_s": None}
     if summary.best_result is not None:
-        final["submission_check"] = asdict(inspect_submission(schema, run / "submission.csv"))
+        final["submission_check"] = asdict(inspect_submission(schema, args.published_output or run / "submission.csv"))
         audit_budget = args.seconds - (time.monotonic() - started) - 5
-        if audit_budget > 10:
+        if args.skip_audit:
+            final["audit"] = {"status": "not_run", "reason": "platform_research_only"}
+        elif audit_budget > 10:
             print("AUDIT: checking the selected configuration on previously unused rows", flush=True)
             final["audit"] = runner.audit(summary.best_spec, summary.best_result, timeout_s=audit_budget)
         else:

@@ -236,6 +236,8 @@ def _worker(config_path, directory, parameters, threads, mode="research", fixed_
             parameters["loss_function"] = "RMSE"
         else:
             parameters["loss_function"] = "Logloss" if y.nunique() == 2 else "MultiClass"
+            if config.get("optimize_macro_f1"):
+                parameters["eval_metric"] = "TotalF1:average=Macro;use_weights=false"
         model = constructor(**parameters)
         kwargs = {} if mode == "audit" else {"eval_set": (x.iloc[valid], labels.iloc[valid]),
                     "early_stopping_rounds": 80, "use_best_model": True}
@@ -310,9 +312,12 @@ class CatBoostRunner:
         self.baseline_from = Path(baseline_from).resolve() if baseline_from else None
         self.seen_effective = set()
         self.champion_score = None
+        self.baseline_parameters = json.loads(Path(self.config_path).read_text()).get("baseline_parameters", dict(DEFAULT_PARAMETERS))
 
     def _cached_baseline(self, task, spec):
         import shutil
+        if self.baseline_parameters != DEFAULT_PARAMETERS:
+            raise DataError('Baseline cache cannot override an adaptive baseline')
         started = time.monotonic()
         source = self.baseline_from
         cached = json.loads((source / "worker-result.json").read_text())
@@ -407,7 +412,7 @@ class CatBoostRunner:
             raise DataError("Generated feature code is not supported by this local runner")
         if spec.proposal.algorithm not in ("baseline", "catboost"):
             raise DataError("This runner supports catboost only")
-        parameters = dict(DEFAULT_PARAMETERS) if spec.proposal.algorithm == "baseline" else validated_parameters(
+        parameters = dict(self.baseline_parameters) if spec.proposal.algorithm == "baseline" else validated_parameters(
             dict(spec.proposal.parameters), task.task_type, require_full=True)
         identity = json.dumps(parameters, sort_keys=True)
         if identity in self.seen_effective:
@@ -422,5 +427,5 @@ class CatBoostRunner:
 
     def audit(self, spec, best_result, *, timeout_s):
         metadata = json.loads(Path(best_result.artifacts["metadata"]).read_text())
-        parameters = dict(DEFAULT_PARAMETERS) if spec.proposal.algorithm == "baseline" else dict(spec.proposal.parameters)
+        parameters = dict(self.baseline_parameters) if spec.proposal.algorithm == "baseline" else dict(spec.proposal.parameters)
         return self._launch("audit", parameters, timeout_s, mode="audit", fixed_iterations=metadata["best_iterations"])
