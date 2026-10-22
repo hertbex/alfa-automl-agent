@@ -292,6 +292,19 @@ class ControllerTests(unittest.TestCase):
             Transport(proposal(4), proposal(5), STOP), task_spec=task("maximize"))
         self.assertEqual(summary.best_result.score, 0.6)
 
+    def test_cached_training_cost_reaches_planner_instead_of_cache_latency(self):
+        class CachedRunner(Runner):
+            def run(self, task, spec, *, timeout_s):
+                result = super().run(task, spec, timeout_s=timeout_s)
+                return replace(result, duration_s=.01,
+                               diagnostics={"original_training_seconds": 240.0})
+        transport = Transport(STOP)
+        self.run_research(CachedRunner(10), transport)
+        context = json.loads(transport.calls[0][2]["messages"][1]["content"])
+        self.assertEqual(context["best"]["training_duration_s"], 240)
+        self.assertEqual(context["recent_experiments"][0]["duration_s"], .01)
+        self.assertEqual(context["recent_experiments"][0]["training_duration_s"], 240)
+
     def test_baseline_runs_before_api_and_survives_api_failure(self):
         runner = Runner(10)
         def transport(*args):
