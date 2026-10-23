@@ -59,10 +59,35 @@ def discover_task(task_path):
     except MetricError as exc:
         raise DataError(str(exc)) from None
     kind, metric = detected['task_type'], detected['metric']
+    # Optional supplied data dictionary: bounded, redacted planner context.
+    dictionary_summary = None
+    dictionary = []
+    for reference in references:
+        if Path(reference).name != 'data_dictionary.csv':
+            continue
+        candidate = (root / reference).resolve()
+        if not candidate.is_relative_to(root):
+            raise DataError('Task data path escapes task directory')
+        if candidate.is_file() and candidate not in dictionary:
+            dictionary.append(candidate)
+    if not dictionary and (root/'data_dictionary.csv').is_file():
+        dictionary = [(root/'data_dictionary.csv').resolve()]
+    if not dictionary:
+        dictionary = [p.resolve() for p in root.rglob('data_dictionary.csv')
+                      if '.automl' not in p.parts and not p.is_symlink()]
+    if len(dictionary) > 1:
+        raise DataError('Ambiguous supplied file: data_dictionary.csv')
+    if dictionary:
+        from .dictionary import read_dictionary
+        selected['data_dictionary.csv'] = dictionary[0]
+        dictionary_summary = read_dictionary(dictionary[0], set(train_columns))
     # No target names, dataset identities or learned parameters are hardcoded.
-    return {'task_file': str(path), 'task_type': kind, 'metric': metric,
+    spec = {'task_file': str(path), 'task_type': kind, 'metric': metric,
             'target': target, 'files': {k:str(v) for k,v in selected.items()},
             'id_columns':[c for c in sample_columns if c != target]}
+    if dictionary_summary is not None:
+        spec['dictionary_summary'] = dictionary_summary
+    return spec
 
 
 def run_task(task_file, seconds, experiments):
