@@ -36,6 +36,37 @@ def platform_reserve(seconds):
     return min(900., max(120., seconds / 12.))
 
 
+def _collect_oof_candidates(experiments_root, publications):
+    """Every successful experiment with OOF artifacts, champions excluded.
+
+    The worker saves out-of-fold artifacts for all successful runs; the blend
+    pool therefore includes the best members of every family (a runner-up
+    lightgbm next to a catboost champion), not only successive champions.
+    """
+    import json as _json
+    known = {str(entry.get("artifacts", {}).get("oof")) for entry in publications}
+    candidates = []
+    if not experiments_root.is_dir():
+        return candidates
+    for directory in sorted(experiments_root.iterdir()):
+        result_path = directory / "worker-result.json"
+        if not result_path.is_file():
+            continue
+        try:
+            data = _json.loads(result_path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        artifacts = data.get("artifacts") or {}
+        oof_path = artifacts.get("oof")
+        if (data.get("status") != "succeeded" or not oof_path
+                or str(oof_path) in known or data.get("score") is None):
+            continue
+        candidates.append({"experiment_id": directory.name,
+                           "title": (data.get("diagnostics") or {}).get("algorithm", directory.name),
+                           "score": data.get("score"), "artifacts": artifacts})
+    return candidates
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
@@ -189,7 +220,10 @@ def main(argv=None):
     blend = None
     if summary.best_result is not None and args.seconds - (time.monotonic() - started) > 30:
         try:
-            blend = blend_published_experiments(task, publisher, publications, y=y,
+            blend_pool = list(publications)
+            for oof_candidate in _collect_oof_candidates(run / "experiments", publications):
+                blend_pool.append(oof_candidate)
+            blend = blend_published_experiments(task, publisher, blend_pool, y=y,
                                                 contract=config.get("output_contract"))
             if blend and blend.get("status") == "ensemble_published":
                 print("BLEND", blend["members"], "oof", blend["ensemble_oof_score"], flush=True)

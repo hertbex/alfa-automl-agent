@@ -34,21 +34,28 @@ class SymmetricPairTests(unittest.TestCase):
         self.assertNotIn("id", flat)
 
 
-def _panel_fixture(rows_per_entity: int = 160, entities: int = 12):
-    rows = rows_per_entity * entities
+def _panel_fixture(buildings: int = 150, years: int = 8):
+    """A realistic panel: coarse categories, per-building dimensions, noise."""
+    rows = buildings * years
     rng = np.random.default_rng(3)
-    entity_ids = np.repeat(np.arange(entities), rows_per_entity)
-    y = pd.Series(entity_ids * 2.0 + rng.normal(size=rows) * 0.05)
-    years = np.tile(np.arange(1, 9), int(np.ceil(rows / 8)))[:rows]
+    building_ids = np.repeat(np.arange(buildings), years)
     frame = pd.DataFrame({
-        "year_factor": years,
-        "facility": entity_ids.astype(str),
-        "floor_area": 1000.0 + entity_ids * 10,
-        "energy_rating": rng.normal(size=rows),
+        "year_factor": np.tile(np.arange(1, years + 1), buildings),
+        "facility_type": (building_ids % 10).astype(str),      # 10 coarse types
         "state": "S1",
+        # Continuous, unique per building: the identity column to discover.
+        "floor_area": 800.0 + building_ids * 13.7,
+        # Coarse shared attribute: splits nothing on its own.
+        "year_built": 1900 + (building_ids % 20) * 3,
+        # Noise: unique per row, must never enter the key.
+        "energy_rating": rng.normal(size=rows),
     })
+    y = pd.Series(building_ids.astype(float) * 1.5 + rng.normal(size=rows) * 0.05)
     all_rows = list(range(rows))
-    folds = [list(fold) for fold in np.array_split(all_rows, 5)]
+    # Interleaved folds so every entity spans several folds (a contiguous
+    # split would align with the contiguous entity blocks and leave every
+    # building wholly inside a single fold).
+    folds = [[row for row in all_rows if row % 5 == part] for part in range(5)]
     config = {"task_type": "regression",
               "oof_folds": {"rows": all_rows, "folds": folds}}
     return frame, y, config
@@ -56,24 +63,24 @@ def _panel_fixture(rows_per_entity: int = 160, entities: int = 12):
 
 class PanelStatisticsTests(unittest.TestCase):
     def test_entity_mean_excludes_the_rows_own_fold(self):
-        from qwen_research.features import _entity_key, _stable_numeric_columns
+        from qwen_research.features import _entity_key
         train, y, config = _panel_fixture()
         test = train.iloc[:5].copy().reset_index(drop=True)
         x, xt, info = build_feature_frame(train, test, y, config,
                                           ["panel_target_stats"])
         self.assertTrue(info["panel_activated"], info)
+        # The greedy panel-signature search must discover the per-building
+        # identity column and never admit per-row noise.
         self.assertIn("floor_area", info["panel_stable_numeric_columns"])
         self.assertNotIn("energy_rating", info["panel_stable_numeric_columns"])
+        self.assertGreaterEqual(info["panel_signature"], 0.9)
         mean = x["entity__oof_target_mean"]
         # Entities present outside the row's fold must match the manual
         # out-of-fold computation exactly; entities wholly inside one fold
         # must fall back to the global prior, never to their own targets.
         rows = np.asarray(config["oof_folds"]["rows"])
         folds = [np.asarray(fold) for fold in config["oof_folds"]["folds"]]
-        preliminary = _entity_key(train, "year_factor")
-        stable = _stable_numeric_columns(train, preliminary,
-                                         ["year_factor", "floor_area", "energy_rating"])
-        keys = _entity_key(train, "year_factor", stable)
+        keys = _entity_key(train, "year_factor", info["panel_stable_numeric_columns"])
         smoothing = 10.0
         covered = 0
         for fold in folds:
@@ -116,7 +123,7 @@ class PanelStatisticsTests(unittest.TestCase):
         self.assertEqual(list(x.columns), list(train.columns))
 
     def test_output_frames_are_finite_and_row_aligned(self):
-        train, y, config = _panel_fixture(rows_per_entity=30, entities=10)
+        train, y, config = _panel_fixture(buildings=130, years=8)
         train["jan_min_temp"] = np.linspace(-10, 10, len(train))
         train["jan_max_temp"] = np.linspace(0, 20, len(train))
         test = train.iloc[:7].copy().reset_index(drop=True)

@@ -12,7 +12,7 @@ import numpy as np
 from qwen_research.blending import blend_published_experiments
 from qwen_research.contracts import ExperimentResult, ExperimentSpec, Hypothesis, TaskSpec
 from qwen_research.submission import PredictionRule, SubmissionPublisher, SubmissionSchema
-from qwen_research.train import _publish_fallback_submission
+from qwen_research.train import _collect_oof_candidates, _publish_fallback_submission
 
 
 def regression_task():
@@ -209,6 +209,38 @@ class FallbackSubmissionTests(BlendFixture):
                                                None, self.root, None, "RMSE", ())
         self.assertEqual(outcome["status"], "failed")
         self.assertIn("error", outcome)
+
+
+class BlendPoolCollectionTests(unittest.TestCase):
+    def test_runner_ups_with_oof_join_the_blend_pool(self):
+        """Non-champion successful experiments must reach the blend input."""
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            experiments = root / "experiments"
+            for name, score, oof in (("e001-catboost", 41.76, "oof1.npz"),
+                                     ("e002-lightgbm", 41.99, "oof2.npz"),
+                                     ("e003-failed", None, None),
+                                     ("e004-no-oof", 43.5, None)):
+                experiment = experiments / name
+                experiment.mkdir(parents=True)
+                artifacts = {}
+                if oof:
+                    artifacts = {"oof": str(experiment / oof),
+                                 "oof_test": str(experiment / "t.npz")}
+                (experiment / "worker-result.json").write_text(json.dumps({
+                    "status": "failed" if score is None and name.endswith("failed") else "succeeded",
+                    "score": score, "artifacts": artifacts,
+                    "diagnostics": {"algorithm": name.split("-")[1]}}), encoding="utf-8")
+            publications = [{"experiment_id": "e001-catboost", "title": "champion",
+                             "score": 41.76,
+                             "artifacts": {"oof": str(experiments / "e001-catboost" / "oof1.npz")}}]
+            collected = _collect_oof_candidates(experiments, publications)
+            ids = [entry["experiment_id"] for entry in collected]
+            self.assertIn("e002-lightgbm", ids)       # runner-up with OOF joins
+            self.assertNotIn("e001-catboost", ids)    # champion not duplicated
+            self.assertNotIn("e003-failed", ids)      # failures never join
+            self.assertNotIn("e004-no-oof", ids)      # no artifacts, no blend
 
 
 if __name__ == "__main__":

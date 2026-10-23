@@ -542,10 +542,21 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         atomic_json(directory / "worker-result.json", {"status": "succeeded", "score": score,
             "duration_s": time.monotonic() - started, "diagnostics": diagnostics,
             "artifacts": artifacts, "evaluation": "untouched_audit_holdout" if mode == "audit" else "development_validation"})
-        if mode == "research" and improved:
+        if mode == "research":
+            # OOF artifacts are saved for EVERY successful experiment so the
+            # final blend can combine families, not only successive champions.
+            # Fold models use the early-stopped iteration count on the same
+            # feature frame; failures degrade to diagnostics only.
+            oof_parameters = dict(parameters)
+            if algorithm == CATBOOST_ALGORITHM:
+                oof_parameters["iterations"] = int(best_iterations)
+            else:
+                iterations_key = ALGORITHM_FAMILIES[algorithm]["iterations_key"]
+                if best_iterations and iterations_key:
+                    oof_parameters[iterations_key] = best_iterations
             _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes,
                                 needs_probabilities, optimize_macro_f1, x, xt, y, labels, cat,
-                                threads, log_target, refit_parameters, artifacts, diagnostics,
+                                threads, log_target, oof_parameters, artifacts, diagnostics,
                                 class_weight_power=class_weight_power)
             atomic_json(directory / "worker-result.json", {"status": "succeeded", "score": score,
                 "duration_s": time.monotonic() - started, "diagnostics": diagnostics,

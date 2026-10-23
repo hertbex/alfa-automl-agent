@@ -98,31 +98,6 @@ def _round_significant(values: pd.Series, digits: int = 3) -> pd.Series:
     return (numeric * factor).round() / factor
 
 
-def _stable_numeric_columns(frame: pd.DataFrame, preliminary: pd.Series,
-                            numeric_columns: List[str]) -> List[str]:
-    """Numerics that are (almost) constant inside repeated preliminary entities.
-
-    Weather-like and noisy measurements vary within an entity and would break
-    duplicate matching; true object attributes (dimensions, year of birth of
-    the entity) stay constant and sharpen the composite key.
-    """
-    counts = preliminary.value_counts()
-    repeated = counts[counts >= 2]
-    if len(repeated) < 10:
-        return []
-    mask = preliminary.isin(repeated.index)
-    stable = []
-    for name in numeric_columns:
-        if name not in frame.columns:
-            continue
-        grouped = frame.loc[mask, name].groupby(preliminary.loc[mask].values)
-        variability = grouped.nunique(dropna=False)
-        # nunique counts NaN as a value; constant-or-NaN columns qualify.
-        if float((variability <= 1).mean()) >= 0.95:
-            stable.append(name)
-    return stable
-
-
 def _entity_key(frame: pd.DataFrame, time_column: Optional[str],
                 extra_numeric: Sequence[str] = ()) -> pd.Series:
     """Composite key over categorical columns plus stable rounded numerics."""
@@ -139,6 +114,71 @@ def _entity_key(frame: pd.DataFrame, time_column: Optional[str],
     if not parts:
         return pd.Series(index=frame.index, dtype=str)
     return parts[0].str.cat(parts[1:], sep="|")
+
+
+_PANEL_MAX_GROUP = 60
+_PANEL_GREEDY_STEPS = 8
+_PANEL_GREEDY_TIME_S = 30.0
+# A column joins the key only on a decisive signature jump: random-value
+# collisions create tiny multi-period pairs worth a few percent of rows,
+# while a true identity column lifts whole coarse groups onto real entities.
+_PANEL_GREEDY_MARGIN = 0.10
+
+
+def _panel_signature_score(key: pd.Series, time_values: pd.Series) -> float:
+    """Fraction of rows in small groups whose entity spans several periods.
+
+    A key identifies real entities when its groups are compact (<= max group
+    size) and each group was observed at more than one time value - the
+    panel signature. Over-specific keys (mostly singleton groups) and coarse
+    keys (huge groups) both score near zero.
+    """
+    counts = key.value_counts()
+    if counts.empty:
+        return 0.0
+    panel = pd.DataFrame({"key": key.to_numpy(), "t": time_values.to_numpy()})
+    periods = panel.groupby("key")["t"].nunique()
+    qualifies = counts[(counts <= _PANEL_MAX_GROUP) & (periods.reindex(counts.index).fillna(0) >= 2)]
+    return float(qualifies.sum()) / max(len(key), 1)
+
+
+def _greedy_panel_key(frame: pd.DataFrame, time_column: str) -> Tuple[pd.Series, List[str], float]:
+    """Greedy forward selection of numeric columns by panel signature.
+
+    Starts from the categorical key; repeatedly adds the rounded numeric
+    column that most increases the fraction of rows inside compact
+    multi-period groups. Weather-like columns split groups into single-period
+    fragments and never help; object dimensions (areas, year of construction)
+    collapse groups onto individual entities and win.
+    """
+    import time as _time
+    started = _time.monotonic()
+    time_values = frame[time_column]
+    categorical = [name for name in frame.columns
+                   if not pd.api.types.is_numeric_dtype(frame[name])]
+    key = _entity_key(frame, time_column) if categorical else (
+        pd.Series([""] * len(frame), index=frame.index, dtype=str))
+    best_score = _panel_signature_score(key, time_values)
+    chosen: List[str] = []
+    candidates = [name for name in _numeric_columns(frame)
+                  if name != time_column and frame[name].nunique(dropna=True) >= 2]
+    # Continuous identifiers carry the specificity; try them first.
+    candidates.sort(key=lambda name: -frame[name].nunique(dropna=True))
+    for _ in range(_PANEL_GREEDY_STEPS):
+        improved = False
+        for name in candidates:
+            if _time.monotonic() - started > _PANEL_GREEDY_TIME_S:
+                break
+            candidate_key = _entity_key(frame, time_column, chosen + [name])
+            score = _panel_signature_score(candidate_key, time_values)
+            if score > best_score + _PANEL_GREEDY_MARGIN:
+                key, best_score, improved = candidate_key, score, True
+                chosen.append(name)
+                candidates.remove(name)
+                break
+        if not improved or _time.monotonic() - started > _PANEL_GREEDY_TIME_S:
+            break
+    return key, chosen, best_score
 
 
 def _development_folds(config: Dict, row_count: int) -> List[np.ndarray]:
@@ -207,33 +247,17 @@ def build_feature_frame(train: pd.DataFrame, test: pd.DataFrame, y: pd.Series,
 
     time_column = detect_time_column(x)
     if "panel_target_stats" in blocks and time_column is not None and len(x) >= _PANEL_MIN_ROWS:
-        numeric_columns = _numeric_columns(x)
-        preliminary = _entity_key(x, time_column)
-        stable = _stable_numeric_columns(x, preliminary, numeric_columns)
-        # Second pass: object dimensions often only become constant inside the
-        # refined key (many distinct buildings share a coarse category), so
-        # re-test the remaining numerics against it and keep the refinement
-        # only when repeated entities survive.
-        remaining = [name for name in numeric_columns
-                     if name not in stable and name != time_column]
-        refined_key = _entity_key(x, time_column, stable)
-        stable_second = _stable_numeric_columns(x, refined_key, remaining)
-        if stable_second:
-            candidate_key = _entity_key(x, time_column, stable + stable_second)
-            candidate_fraction = 1.0 - candidate_key.nunique() / max(len(candidate_key), 1)
-            current_fraction = 1.0 - refined_key.nunique() / max(len(refined_key), 1)
-            if candidate_fraction >= _PANEL_MIN_DUPLICATE_FRACTION:
-                stable = stable + stable_second
-                key_train = candidate_key
-                info["panel_refined_numeric_columns"] = stable_second
-            else:
-                key_train = refined_key
-        else:
-            key_train = refined_key
-        key_test = _entity_key(xt, time_column, stable)
+        # Greedy panel-signature search picks the entity key: columns join the
+        # key only when they increase the fraction of rows inside compact
+        # multi-period groups. Falls back to the categorical key when the
+        # signature never improves (no real panel structure).
+        key_train, key_columns, signature = _greedy_panel_key(x, time_column)
+        key_test = _entity_key(xt, time_column, key_columns)
         duplicate_fraction = 1.0 - key_train.nunique() / max(len(key_train), 1)
         info["panel_duplicate_fraction"] = round(float(duplicate_fraction), 4)
-        info["panel_stable_numeric_columns"] = stable
+        info["panel_stable_numeric_columns"] = key_columns
+        info["panel_signature"] = round(float(signature), 4)
+        stable = key_columns
         is_classification = config.get("task_type") == "classification"
         classes = (sorted(str(value) for value in pd.Series(y).astype(str).unique())
                    if is_classification else None)
