@@ -250,22 +250,28 @@ def test_langgraph_engine_if_available(tmp_path):
     assert summary["champion_score"] == pytest.approx(0.4)
 
 
-def test_single_experiment_budget_never_calls_the_llm(tmp_path):
+@pytest.mark.parametrize("engine", ["fallback", pytest.param(
+    "langgraph", marks=pytest.mark.skipif(not LANGGRAPH_AVAILABLE,
+    reason="langgraph is not installed in this environment"))])
+def test_single_experiment_budget_never_calls_the_llm(tmp_path, engine):
     # REVIEW P1: with max_experiments=1 the baseline spends the whole budget,
-    # so the critic (an LLM call) must never run.
+    # so the critic (an LLM call) must never run. Verified on both engines.
     planner = StubPlanner([experiment_decision(GOOD_HYPOTHESIS)] * 5)
     runner = StubRunner([0.5])
     publisher = StubPublisher()
     summary = run_research(planner, runner, publisher, make_task_env(tmp_path),
                            task=TASK, limits=limits(max_experiments=1),
-                           engine="fallback")
+                           engine=engine)
     assert summary["experiments"] == 1
     assert planner.calls == 0
     assert summary["reason"] == "experiment_limit"
     assert summary["champion_score"] == pytest.approx(0.5)
 
 
-def test_api_error_stops_with_real_cause_instead_of_json_repair(tmp_path):
+@pytest.mark.parametrize("engine", ["fallback", pytest.param(
+    "langgraph", marks=pytest.mark.skipif(not LANGGRAPH_AVAILABLE,
+    reason="langgraph is not installed in this environment"))])
+def test_api_error_stops_with_real_cause_instead_of_json_repair(tmp_path, engine):
     # REVIEW P1: a 401 from the proxy is an access problem, not malformed JSON;
     # it must stop the loop as llm_unavailable without repair retries.
     planner = StubPlanner([], error=APIError(401))
@@ -273,7 +279,7 @@ def test_api_error_stops_with_real_cause_instead_of_json_repair(tmp_path):
     publisher = StubPublisher()
     summary = run_research(planner, runner, publisher, make_task_env(tmp_path),
                            task=TASK, limits=limits(max_format_repairs=3),
-                           engine="fallback")
+                           engine=engine)
     assert planner.calls == 1
     assert summary["reason"] == "llm_unavailable"
     events = (make_event_list(tmp_path))

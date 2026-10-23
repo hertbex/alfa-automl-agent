@@ -27,6 +27,17 @@ python3 -m qwen_research.live check-config
 При успехе выводится `configured_not_verified`: это **не** подтверждение доступности API.
 При отсутствии обязательных переменных — код 1 и явная ошибка.
 
+Локально команды можно запускать через загрузчик приватного окружения
+(`run_local.py live ...`): он подставляет `OPENAI_API_KEY`, `OPENAI_BASE_URL`,
+`OPENAI_MODEL` из gitignored-файла `.secrets/automl-api.json`, если тот есть;
+уже заданные переменные окружения имеют приоритет. Файл не попадает в Git
+и в архив сабмита; на платформе переменные задаёт платформа.
+
+```bash
+python3 run_local.py live check-config
+python3 run_local.py live check-api
+```
+
 ## Один настоящий запрос без датасета
 
 ```bash

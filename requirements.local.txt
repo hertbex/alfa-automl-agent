@@ -7,3 +7,7 @@ joblib==1.4.2
 threadpoolctl==3.6.0
 requests==2.32.3
 psutil==6.1.1
+# Matches the platform pin (requirements.txt): lets tests/graph run on the
+# real langgraph engine locally; mas_graph degrades to the bundled engine
+# when it is absent (offline containers without the package).
+langgraph==0.6.7
