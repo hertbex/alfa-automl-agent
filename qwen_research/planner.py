@@ -5,7 +5,8 @@ import os
 from typing import Any, Callable, Dict, List, Optional
 
 from .client import LLMError, LLMBudgetExceeded, QwenClient, QwenConfig
-from .contracts import ContractError, Decision, TaskSpec, json_text, parse_decision
+from .contracts import (ContractError, Decision, Hypothesis, TaskSpec, json_text,
+                        parse_decision)
 from .journal import Redactor
 
 
@@ -77,6 +78,7 @@ class QwenPlanner:
         return cls(client_factory=lambda: QwenClient(QwenConfig.from_env()),
                    redactor=Redactor([os.environ.get("OPENAI_API_KEY", "")]))
 
+
     @property
     def client(self) -> QwenClient:
         if self._client is None:
@@ -127,3 +129,93 @@ class QwenPlanner:
             {"role": "user", "content": text},
         ], deadline=deadline)
         return parse_decision(response, task)
+
+
+_ALL_BLOCKS = ["symmetric_pairs", "panel_target_stats",
+               "group_numeric_stats", "missing_group_stats"]
+
+
+def build_curriculum(task_type: str, allowed) -> list:
+    """Deterministic first hypotheses targeting the measured loss structure.
+
+    Deep trees over universal feature blocks (panel entity target statistics,
+    symmetric pair ratios, group z-scores, group imputation); smooth class
+    weights for imbalanced classification. Every preset passes the family
+    contract; unavailable families are skipped. Bound sizes so one experiment
+    (including the fixed OOF stage) fits the per-experiment time budget.
+    """
+    from .algorithms import validate_parameters
+    presets = {
+        "classification": [
+            ("catboost", {"iterations": 2000, "depth": 8, "learning_rate": 0.05,
+                          "l2_leaf_reg": 3.0, "add_missing_count": True,
+                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),
+            ("lightgbm", {"n_estimators": 2500, "num_leaves": 127, "learning_rate": 0.03,
+                          "min_child_samples": 20, "feature_fraction": 0.7,
+                          "bagging_fraction": 0.8, "reg_lambda": 5.0,
+                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.35}),
+            ("xgboost", {"n_estimators": 2000, "max_depth": 8, "learning_rate": 0.04,
+                         "subsample": 0.8, "colsample_bytree": 0.7,
+                         "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),
+        ],
+        "regression": [
+            ("catboost", {"iterations": 2000, "depth": 8, "learning_rate": 0.05,
+                          "l2_leaf_reg": 3.0, "add_missing_count": True,
+                          "feature_blocks": _ALL_BLOCKS}),
+            ("lightgbm", {"n_estimators": 3000, "num_leaves": 127, "learning_rate": 0.03,
+                          "min_child_samples": 20, "feature_fraction": 0.7,
+                          "bagging_fraction": 0.8, "reg_lambda": 5.0,
+                          "feature_blocks": _ALL_BLOCKS}),
+            ("catboost", {"iterations": 2000, "depth": 8, "learning_rate": 0.05,
+                          "l2_leaf_reg": 3.0, "log_target": True,
+                          "feature_blocks": _ALL_BLOCKS}),
+            ("xgboost", {"n_estimators": 2000, "max_depth": 8, "learning_rate": 0.04,
+                         "subsample": 0.8, "colsample_bytree": 0.7,
+                         "feature_blocks": _ALL_BLOCKS}),
+        ],
+    }
+    queue = []
+    for index, (algorithm, parameters) in enumerate(presets.get(task_type, [])):
+        if algorithm not in allowed:
+            continue
+        try:
+            validate_parameters(algorithm, dict(parameters), task_type, require_full=True)
+        except ValueError:
+            continue
+        queue.append(Hypothesis(
+            f"Curriculum {index + 1}: {algorithm} + universal feature blocks",
+            "Guided first experiments target panel structure, pair ratios and "
+            "class imbalance before free LLM search starts",
+            f"{algorithm} with deep trees over generated feature blocks"
+            + (" and smoothed class weights" if parameters.get("class_weight_power") else ""),
+            algorithm, dict(parameters),
+            "A materially different hypothesis space than default hyperparameters"))
+    return queue
+
+
+class CurriculumPlanner:
+    """Serves deterministic curriculum presets, then delegates to the LLM.
+
+    Repair feedback and everything after the queue goes to the wrapped
+    QwenPlanner unchanged; the controller's duplicate guard still applies.
+    """
+
+    def __init__(self, inner: QwenPlanner, *, task_type: str, allowed):
+        self.inner = inner
+        self.redactor = inner.redactor
+        self._queue = build_curriculum(task_type, allowed)
+
+    def usage(self) -> Dict[str, Any]:
+        return self.inner.usage()
+
+    def propose(self, task: TaskSpec, history: List[Dict[str, Any]],
+                best: Optional[Dict[str, Any]], *, deadline: float,
+                remaining_s: float, feedback: Optional[Dict[str, Any]] = None) -> Decision:
+        if feedback is None:
+            while self._queue:
+                hypothesis = self._queue.pop(0)
+                if hypothesis.algorithm in task.allowed_algorithms:
+                    return Decision("experiment", proposal=hypothesis)
+        return self.inner.propose(task, history, best, deadline=deadline,
+                                  remaining_s=remaining_s, feedback=feedback)
+

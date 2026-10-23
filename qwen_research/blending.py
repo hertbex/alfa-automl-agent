@@ -242,6 +242,20 @@ def blend_published_experiments(task: TaskSpec, publisher: SubmissionPublisher,
                 "ensemble_oof_score": current_score, "single_oof_score": best_single_score,
                 "skipped": skipped}
     combined_test = _combine(members, weights, "test")
+    calibration = None
+    if task.task_type == "classification" and not metric_requires_probabilities(task.metric):
+        # Fit per-class multipliers on the blended OOF matrix and apply them
+        # to the blended test matrix before labels are produced.
+        from .calibration import optimize_class_multipliers
+        combined_oof = _combine(members, weights, "oof")
+        multipliers, calibrated_f1, baseline_f1 = optimize_class_multipliers(
+            combined_oof, truth, classes)
+        if calibrated_f1 > baseline_f1 + 1e-9:
+            combined_test = combined_test * multipliers
+            calibration = {"macro_f1_raw": round(float(baseline_f1), 6),
+                           "macro_f1_calibrated": round(float(calibrated_f1), 6),
+                           "multipliers": {str(label): round(float(value), 4)
+                                           for label, value in zip(classes, multipliers)}}
     import pandas as pd
     sample = pd.read_csv(publisher.schema.sample_path, dtype=str, keep_default_na=False)
     fill_contract = _contract_for_publication(publisher, task, contract, classes)
@@ -271,4 +285,5 @@ def blend_published_experiments(task: TaskSpec, publisher: SubmissionPublisher,
             "members": [member.experiment_id for member in members],
             "weights": [float(value) for value in weights],
             "ensemble_oof_score": current_score, "single_oof_score": best_single_score,
+            "calibration": calibration,
             "skipped": skipped}

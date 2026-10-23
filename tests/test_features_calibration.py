@@ -1,0 +1,256 @@
+"""Unit checks for universal feature blocks, calibration and class weights.
+
+All fixtures are tiny synthetic arrays; the leakage test asserts the strict
+out-of-fold property of panel statistics numerically.
+"""
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from qwen_research.algorithms import (AlgorithmError, power_class_weights,
+                                      validate_parameters)
+from qwen_research.calibration import (calibrated_argmax,
+                                       optimize_class_multipliers)
+from qwen_research.features import (FEATURE_BLOCKS, build_feature_frame,
+                                    detect_symmetric_pairs)
+
+
+class SymmetricPairTests(unittest.TestCase):
+    def test_mirrored_names_are_detected(self):
+        columns = ["id", "sbytes", "dbytes", "spkts", "dpkts", "heating_degree_days",
+                   "cooling_degree_days", "january_min_temp_c", "january_max_temp_c",
+                   "unrelated"]
+        pairs = detect_symmetric_pairs(columns)
+        self.assertIn(("sbytes", "dbytes"), pairs)
+        self.assertIn(("heating_degree_days", "cooling_degree_days"), pairs)
+        self.assertIn(("january_min_temp_c", "january_max_temp_c"), pairs)
+        flat = {name for pair in pairs for name in pair}
+        self.assertNotIn("unrelated", flat)
+        self.assertNotIn("id", flat)
+
+
+def _panel_fixture(rows_per_entity: int = 160, entities: int = 12):
+    rows = rows_per_entity * entities
+    rng = np.random.default_rng(3)
+    entity_ids = np.repeat(np.arange(entities), rows_per_entity)
+    y = pd.Series(entity_ids * 2.0 + rng.normal(size=rows) * 0.05)
+    years = np.tile(np.arange(1, 9), int(np.ceil(rows / 8)))[:rows]
+    frame = pd.DataFrame({
+        "year_factor": years,
+        "facility": entity_ids.astype(str),
+        "floor_area": 1000.0 + entity_ids * 10,
+        "energy_rating": rng.normal(size=rows),
+        "state": "S1",
+    })
+    all_rows = list(range(rows))
+    folds = [list(fold) for fold in np.array_split(all_rows, 5)]
+    config = {"task_type": "regression",
+              "oof_folds": {"rows": all_rows, "folds": folds}}
+    return frame, y, config
+
+
+class PanelStatisticsTests(unittest.TestCase):
+    def test_entity_mean_excludes_the_rows_own_fold(self):
+        from qwen_research.features import _entity_key, _stable_numeric_columns
+        train, y, config = _panel_fixture()
+        test = train.iloc[:5].copy().reset_index(drop=True)
+        x, xt, info = build_feature_frame(train, test, y, config,
+                                          ["panel_target_stats"])
+        self.assertTrue(info["panel_activated"], info)
+        self.assertIn("floor_area", info["panel_stable_numeric_columns"])
+        self.assertNotIn("energy_rating", info["panel_stable_numeric_columns"])
+        mean = x["entity__oof_target_mean"]
+        # Entities present outside the row's fold must match the manual
+        # out-of-fold computation exactly; entities wholly inside one fold
+        # must fall back to the global prior, never to their own targets.
+        rows = np.asarray(config["oof_folds"]["rows"])
+        folds = [np.asarray(fold) for fold in config["oof_folds"]["folds"]]
+        preliminary = _entity_key(train, "year_factor")
+        stable = _stable_numeric_columns(train, preliminary,
+                                         ["year_factor", "floor_area", "energy_rating"])
+        keys = _entity_key(train, "year_factor", stable)
+        smoothing = 10.0
+        covered = 0
+        for fold in folds:
+            inside = fold[fold < len(train)]
+            outside = np.setdiff1d(rows[rows < len(train)], inside)
+            subset_keys = keys.iloc[outside]
+            targets = y.iloc[outside]
+            counts = subset_keys.value_counts()
+            prior = float(targets.mean())
+            smoothed = {}
+            for key in counts.index:
+                member = targets[subset_keys == key]
+                smoothed[key] = (member.sum() + smoothing * prior) / (len(member) + smoothing)
+            expected = keys.iloc[inside].map(smoothed)
+            has_statistic = expected.notna().to_numpy()
+            np.testing.assert_allclose(mean.to_numpy()[inside][has_statistic],
+                                       expected.to_numpy()[has_statistic], rtol=1e-6)
+            covered += int(has_statistic.sum())
+            # Rows without an out-of-fold view carry the global prior, which
+            # must differ from their own entity mean (leak guard).
+            uncovered = ~has_statistic
+            if uncovered.any():
+                global_prior = float(y.mean())
+                values = mean.to_numpy()[inside][uncovered]
+                # Exact prior equality proves no entity-specific target
+                # leaked into rows without an out-of-fold view (entities in
+                # this fold average far from the global prior).
+                np.testing.assert_allclose(values, global_prior, rtol=1e-5)
+        self.assertGreater(covered, 0)
+
+    def test_blocks_without_triggers_change_nothing(self):
+        rng = np.random.default_rng(5)
+        train = pd.DataFrame({"a": rng.normal(size=300), "b": rng.normal(size=300)})
+        y = pd.Series(rng.normal(size=300))
+        config = {"task_type": "regression", "oof_folds": {}}
+        test = train.iloc[:10].copy().reset_index(drop=True)
+        x, xt, info = build_feature_frame(train, test, y, config, list(FEATURE_BLOCKS))
+        self.assertFalse(info["panel_activated"])
+        self.assertEqual(info["added_columns"], 0)
+        self.assertEqual(list(x.columns), list(train.columns))
+
+    def test_output_frames_are_finite_and_row_aligned(self):
+        train, y, config = _panel_fixture(rows_per_entity=30, entities=10)
+        train["jan_min_temp"] = np.linspace(-10, 10, len(train))
+        train["jan_max_temp"] = np.linspace(0, 20, len(train))
+        test = train.iloc[:7].copy().reset_index(drop=True)
+        original = set(train.columns)
+        x, xt, info = build_feature_frame(train, test, y, config,
+                                          ["symmetric_pairs", "panel_target_stats",
+                                           "missing_group_stats"])
+        self.assertEqual(len(x), len(train))
+        self.assertEqual(len(xt), len(test))
+        added = [name for name in x.columns if name not in original]
+        self.assertTrue(added)
+        for frame in (x, xt):
+            for name in added:
+                self.assertTrue(np.isfinite(pd.to_numeric(frame[name], errors="coerce")).all(),
+                                name)
+
+
+class CalibrationTests(unittest.TestCase):
+    def test_multipliers_recover_a_rare_class_lost_by_argmax(self):
+        rng = np.random.default_rng(7)
+        classes = ["common", "rare"]
+        truth = np.asarray(["common"] * 60 + ["rare"] * 20)
+        matrix = np.zeros((80, 2))
+        matrix[:60, 0] = rng.uniform(0.55, 0.9, 60)
+        matrix[:60, 1] = 1 - matrix[:60, 0]
+        matrix[60:, 0] = rng.uniform(0.45, 0.55, 20)   # barely loses argmax
+        matrix[60:, 1] = 1 - matrix[60:, 0]
+        multipliers, calibrated, baseline = optimize_class_multipliers(
+            matrix, truth, classes)
+        self.assertGreater(calibrated, baseline)
+        labels = calibrated_argmax(matrix, classes, multipliers)
+        self.assertTrue((labels[60:] == "rare").mean() > 0.5)
+        # Calibration never degrades the fitted metric below the argmax baseline.
+        self.assertGreaterEqual(calibrated, baseline - 1e-12)
+
+    def test_calibration_never_moves_when_it_cannot_help(self):
+        matrix = np.asarray([[0.9, 0.1], [0.2, 0.8], [0.85, 0.15], [0.3, 0.7]])
+        truth = ["a", "b", "a", "b"]
+        multipliers, calibrated, baseline = optimize_class_multipliers(
+            matrix, truth, ["a", "b"])
+        self.assertAlmostEqual(calibrated, baseline)
+        np.testing.assert_allclose(multipliers, np.ones(2))
+
+
+class ClassWeightTests(unittest.TestCase):
+    def test_power_weights_are_normalized_and_favor_rare_classes(self):
+        labels = ["a"] * 90 + ["b"] * 10
+        weights = power_class_weights(labels, 0.5)
+        self.assertAlmostEqual(weights.mean(), 1.0)
+        self.assertGreater(weights[90:].mean(), weights[:90].mean())
+        self.assertIsNone(power_class_weights(["a"] * 100, 0.5))
+
+    def test_schema_accepts_blocks_and_power_and_rejects_garbage(self):
+        full = {"iterations": 100, "depth": 6, "learning_rate": 0.05,
+                "l2_leaf_reg": 3.0}
+        validated = validate_parameters("catboost",
+                                        dict(full, feature_blocks=["symmetric_pairs"],
+                                             class_weight_power=0.5),
+                                        "classification", require_full=True)
+        self.assertEqual(validated["feature_blocks"], ["symmetric_pairs"])
+        self.assertEqual(validated["class_weight_power"], 0.5)
+        with self.assertRaises(AlgorithmError):
+            validate_parameters("catboost",
+                                dict(full, feature_blocks=["nonexistent_block"]),
+                                "classification")
+        with self.assertRaises(AlgorithmError):
+            validate_parameters("catboost", dict(full, class_weight_power=1.5),
+                                "classification")
+        with self.assertRaises(AlgorithmError):
+            validate_parameters("catboost", dict(full, class_weight_power=0.5),
+                                "regression")
+        with self.assertRaises(AlgorithmError):
+            validate_parameters("catboost", dict(full, feature_blocks=[]), "regression")
+
+
+class CurriculumTests(unittest.TestCase):
+    def test_presets_are_contract_valid_for_both_task_types(self):
+        from qwen_research.planner import build_curriculum
+        from qwen_research.algorithms import available_algorithms
+        available = tuple(available_algorithms())
+        for task_type in ("regression", "classification"):
+            queue = build_curriculum(task_type, available)
+            self.assertGreaterEqual(len(queue), 2, task_type)
+            for hypothesis in queue:
+                validate_parameters(hypothesis.algorithm, dict(hypothesis.parameters),
+                                    task_type, require_full=True)
+
+
+class WorkerIntegrationTests(unittest.TestCase):
+    def test_classification_with_blocks_weights_and_calibration_publishes(self):
+        from qwen_research.tabular import CatBoostRunner, prepare_data
+        from qwen_research.journal import atomic_json
+        from qwen_research.metrics import output_contract
+        from qwen_research.submission import PredictionRule, SubmissionSchema, inspect_submission
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rng = np.random.default_rng(23)
+            target = pd.Series(rng.choice(["a", "b", "c"], size=240, p=[.6, .3, .1]))
+            train = pd.DataFrame({"id": range(240), "x": rng.normal(size=240),
+                                  "sbytes": rng.uniform(1, 100, 240),
+                                  "dbytes": rng.uniform(1, 100, 240),
+                                  "target": target})
+            test = pd.DataFrame({"id": range(1000, 1010), "x": rng.normal(size=10),
+                                 "sbytes": rng.uniform(1, 100, 10),
+                                 "dbytes": rng.uniform(1, 100, 10)})
+            train.to_csv(root / "train.csv", index=False)
+            test.to_csv(root / "test.csv", index=False)
+            pd.DataFrame({"id": test["id"], "target": "a"}).to_csv(
+                root / "sample_submission.csv", index=False)
+            config = prepare_data(root, "target", "classification", root / "config.json")
+            config["metric"] = "Macro F1"
+            config["direction"] = "maximize"
+            config["output_contract"] = output_contract(
+                ["id", "target"], ["id", "x"], "target", "classification",
+                "Macro F1", ["a", "b", "c"])
+            atomic_json(root / "config.json", config)
+            runner = CatBoostRunner(root / "config.json", root / "experiments", threads=1)
+            parameters = {"iterations": 60, "depth": 4, "learning_rate": 0.1,
+                          "l2_leaf_reg": 3.0,
+                          "feature_blocks": ["symmetric_pairs", "group_numeric_stats"],
+                          "class_weight_power": 0.5}
+            result = runner._launch("fixture", "catboost", parameters, 240,
+                                    champion_score=-1e9)
+            self.assertEqual(result["status"], "succeeded", result.get("error"))
+            diagnostics = result["diagnostics"]
+            self.assertGreater(diagnostics["feature_blocks"]["added_columns"], 0)
+            self.assertIn("calibration", diagnostics)
+            metadata = json.loads(Path(result["artifacts"]["metadata"]).read_text())
+            self.assertIn("symmetric_pairs", metadata["feature_blocks"])
+            schema = SubmissionSchema.from_sample(
+                root / "sample_submission.csv", id_columns=("id",),
+                rules={"target": PredictionRule("label", ("a", "b", "c"))})
+            inspect_submission(schema, Path(result["artifacts"]["submission"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

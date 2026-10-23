@@ -380,10 +380,10 @@ def fill_submission_columns(sample, contract, *, regression_values=None,
     order = [str(value) for value in classes or ()]
     if len(order) < 2 or len(set(order)) != len(order):
         raise MetricError("Classification submissions need at least two unique classes")
-    matrix = _probability_matrix(probabilities, int(np.asarray(probabilities).shape[0]), order)
     mapping = {str(column): str(label)
                for column, label in (contract.get("probability_columns") or {}).items()}
     if kind == "probability":
+        matrix = _probability_matrix(probabilities, int(np.asarray(probabilities).shape[0]), order)
         if not mapping or any(column not in outputs or label not in order
                               for column, label in mapping.items()):
             raise MetricError("Contract probability columns do not match the template classes")
@@ -393,6 +393,12 @@ def fill_submission_columns(sample, contract, *, regression_values=None,
     if kind == "label":
         if outputs != [contract.get("target")]:
             raise MetricError("Label template must have one target output column")
+        # Labels only need argmax; rows may be rescaled (e.g. calibrated
+        # per-class multipliers) without summing to one.
+        matrix = np.asarray(probabilities, dtype="float64")
+        if (matrix.ndim != 2 or matrix.shape != (len(sample), len(order))
+                or not np.isfinite(matrix).all()):
+            raise MetricError("Label predictions need a finite (rows, classes) matrix")
         sample[outputs[0]] = np.asarray(
             [order[position] for position in matrix.argmax(axis=1)])
         return sample

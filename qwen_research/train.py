@@ -17,7 +17,7 @@ from .journal import atomic_json
 from .metrics import (MetricError, compute_metric, fill_submission_columns, metric_direction,
                       metric_spec, metric_task_type, output_contract,
                       positive_class_from_text)
-from .planner import QwenPlanner
+from .planner import CurriculumPlanner, QwenPlanner
 from .algorithms import FAMILIES as ALGORITHM_FAMILIES, algorithm_schemas, available_algorithms
 from .preflight import write_config
 from .submission import PredictionRule, SubmissionPublisher, SubmissionSchema, inspect_submission
@@ -171,9 +171,12 @@ def main(argv=None):
                   "seconds", round(result.duration_s, 2), flush=True)
         except BrokenPipeError:
             pass
-    summary = ResearchController(QwenPlanner.from_env(), runner, run_directory=run / "journals",
-                                limits=limits, on_accept=accept,
-                                on_baseline_failed=publish_fallback).run(task)
+    summary = ResearchController(
+        CurriculumPlanner(QwenPlanner.from_env(), task_type=args.task_type,
+                          allowed=allowed),
+        runner, run_directory=run / "journals",
+        limits=limits, on_accept=accept,
+        on_baseline_failed=publish_fallback).run(task)
     # Final blending happens inside the remaining budget and before the audit;
     # it never trains and cannot corrupt the published submission on failure.
     blend = None

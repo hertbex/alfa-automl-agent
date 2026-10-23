@@ -21,6 +21,10 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         raise DataError("Use 1..8 threads")
     directory = Path(model_directory).resolve()
     metadata = json.loads((directory / "model-metadata.json").read_text(encoding="utf-8"))
+    if metadata.get("feature_blocks"):
+        raise DataError("This model was trained with generated feature blocks; "
+                        "use the published submission.csv (block-aware predict "
+                        "is not implemented yet)")
     target = target or metadata.get("target")
     task_type = task_type or metadata.get("task_type")
     if not target or task_type not in ("regression", "classification"):

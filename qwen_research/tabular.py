@@ -311,11 +311,18 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         _, sample, x, xt, y, cat = load_frames(config)
         add_missing = parameters.pop("add_missing_count", False)
         log_target = parameters.pop("log_target", False)
+        feature_blocks = tuple(parameters.pop("feature_blocks", ()) or ())
+        class_weight_power = (float(parameters.pop("class_weight_power", 0.0) or 0.0)
+                              if kind == "classification" else 0.0)
         if add_missing:
             if "__automl_missing_count" in x:
                 raise DataError("Reserved generated feature name already exists")
             x["__automl_missing_count"] = x.isna().sum(axis=1)
             xt["__automl_missing_count"] = xt.isna().sum(axis=1)
+        feature_info = {"requested_blocks": list(feature_blocks), "added_columns": 0}
+        if feature_blocks:
+            from .features import build_feature_frame
+            x, xt, feature_info = build_feature_frame(x, xt, y, config, feature_blocks)
         if log_target and bool((y < 0).any()):
             raise DataError("log_target requires nonnegative targets")
         fit = config["train_indices"]
@@ -331,6 +338,10 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         needs_probabilities = (kind == "classification"
                                and metric_requires_probabilities(metric_name))
         optimize_macro_f1 = bool(config.get("optimize_macro_f1")) and metric_name == "Macro F1"
+        sample_weights = None
+        if class_weight_power > 0.0 and kind == "classification":
+            from .algorithms import power_class_weights
+            sample_weights = power_class_weights(labels.iloc[fit], class_weight_power)
         if algorithm == CATBOOST_ALGORITHM:
             from catboost import CatBoostClassifier, CatBoostRegressor
             constructor = CatBoostRegressor if kind == "regression" else CatBoostClassifier
@@ -346,6 +357,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             model = constructor(**parameters)
             kwargs = {} if mode == "audit" else {"eval_set": (x.iloc[valid], labels.iloc[valid]),
                         "early_stopping_rounds": 80, "use_best_model": True}
+            if sample_weights is not None:
+                kwargs["sample_weight"] = sample_weights
             atomic_json(directory / "progress.json", {"stage": "fitting_audit" if mode == "audit" else "fitting_validation",
                                                       "elapsed_s": time.monotonic() - started})
             model.fit(x.iloc[fit], labels.iloc[fit], cat_features=cat, **kwargs)
@@ -367,7 +380,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 None if mode == "audit" else x.iloc[valid],
                 None if mode == "audit" else labels.iloc[valid],
                 x, xt, cat, threads=threads, seed=config["seed"],
-                optimize_macro_f1=optimize_macro_f1)
+                optimize_macro_f1=optimize_macro_f1, sample_weight=sample_weights)
             valid_matrix = prep.transform(x.iloc[valid])
             if kind == "classification":
                 probabilities, model_classes = predict_proba_family(algorithm, kind, model, valid_matrix)
@@ -379,6 +392,23 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             source = "real_" + algorithm + "_training"
         if kind == "regression" and log_target:
             prediction = np.expm1(prediction)
+        calibration_info = None
+        if (kind == "classification" and not needs_probabilities
+                and probabilities is not None and mode != "audit"):
+            # Label metrics: fit per-class multipliers on the out-of-sample
+            # validation probabilities and re-predict with them. Rare-class
+            # recall under Macro F1 recovers without touching the model.
+            from .calibration import optimize_class_multipliers
+            multipliers, calibrated_score, baseline_score = optimize_class_multipliers(
+                probabilities, y.iloc[valid], classes)
+            if calibrated_score > baseline_score + 1e-9:
+                from .calibration import calibrated_argmax
+                prediction = calibrated_argmax(probabilities, classes, multipliers)
+                calibration_info = {"fitted_on": "validation_rows",
+                                    "macro_f1_raw": round(float(baseline_score), 6),
+                                    "macro_f1_calibrated": round(float(calibrated_score), 6),
+                                    "multipliers": {str(label): round(float(value), 4)
+                                                    for label, value in zip(classes, multipliers)}}
         if kind == "classification":
             score = compute_metric(metric_name, y.iloc[valid],
                                    probabilities if needs_probabilities else prediction,
@@ -388,7 +418,9 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         diagnostics = {"validation_rows": len(valid), "fit_rows": len(fit),
                        "best_iterations": best_iterations, "source": source,
                        "effective_parameters": effective_parameters, "algorithm": algorithm,
-                       "metric": metric_name}
+                       "metric": metric_name, "feature_blocks": feature_info,
+                       "class_weight_power": class_weight_power or None,
+                       "calibration": calibration_info}
         if kind == "classification":
             from sklearn.metrics import accuracy_score
             diagnostics.update(accuracy=float(accuracy_score(y.iloc[valid], prediction)),
@@ -406,11 +438,16 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                                                       "elapsed_s": time.monotonic() - started})
             test_prediction = None
             test_probabilities = None
+            full_weights = None
+            if class_weight_power > 0.0 and kind == "classification":
+                from .algorithms import power_class_weights
+                full_weights = power_class_weights(labels, class_weight_power)
             if algorithm == CATBOOST_ALGORITHM:
                 parameters["iterations"] = best_iterations
                 refit_parameters = dict(parameters)
                 final_model = constructor(**parameters)
-                final_model.fit(x, labels, cat_features=cat)
+                fit_kwargs = {"sample_weight": full_weights} if full_weights is not None else {}
+                final_model.fit(x, labels, cat_features=cat, **fit_kwargs)
                 if kind == "classification":
                     raw_matrix = np.asarray(final_model.predict_proba(xt), dtype="float64")
                     test_probabilities = align_probability_matrix(
@@ -425,7 +462,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 prep_full, final_model, _ = prepare_and_fit(
                     algorithm, kind, refit_parameters, x, labels, None, None, x, xt, cat,
                     threads=threads, seed=config["seed"],
-                    optimize_macro_f1=optimize_macro_f1)
+                    optimize_macro_f1=optimize_macro_f1, sample_weight=full_weights)
                 full_matrix = prep_full.transform(xt)
                 if kind == "classification":
                     test_probabilities, model_classes = predict_proba_family(
@@ -435,6 +472,13 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                     test_prediction = predict_family(algorithm, kind, final_model, full_matrix).reshape(-1)
             if kind == "regression" and log_target:
                 test_prediction = np.expm1(test_prediction)
+            if calibration_info is not None and test_probabilities is not None:
+                # The champion's submission uses the multipliers fitted on the
+                # validation rows: rare classes keep their boosted recall.
+                multiplier_vector = np.asarray(
+                    [calibration_info["multipliers"][str(label)] for label in classes],
+                    dtype="float64")
+                test_probabilities = test_probabilities * multiplier_vector
             # The output contract (train.py stores it in data-config.json) decides
             # which template columns are filled; multiclass probability templates
             # get one column per class instead of argmax labels.
@@ -486,6 +530,9 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 "probability_class": str(positive) if positive is not None else None,
                 "output_columns": list(contract["output_columns"]),
                 "probability_columns": {str(k): str(v) for k, v in probability_columns.items()},
+                "feature_blocks": list(feature_blocks),
+                "class_weight_power": class_weight_power or None,
+                "calibration": calibration_info,
                 "classes": classes if kind == "classification" else None,
                 "data_fingerprint": config.get("data_fingerprint") or data_fingerprint(config["data_directory"])})
             artifacts = {"submission": str(csv_path.resolve()), "model": str(model_path.resolve()),
@@ -498,7 +545,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         if mode == "research" and improved:
             _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes,
                                 needs_probabilities, optimize_macro_f1, x, xt, y, labels, cat,
-                                threads, log_target, refit_parameters, artifacts, diagnostics)
+                                threads, log_target, refit_parameters, artifacts, diagnostics,
+                                class_weight_power=class_weight_power)
             atomic_json(directory / "worker-result.json", {"status": "succeeded", "score": score,
                 "duration_s": time.monotonic() - started, "diagnostics": diagnostics,
                 "artifacts": artifacts, "evaluation": "development_validation"})
@@ -511,7 +559,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
 
 def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes,
                         needs_probabilities, optimize_macro_f1, x, xt, y, labels, cat,
-                        threads, log_target, fold_parameters, artifacts, diagnostics):
+                        threads, log_target, fold_parameters, artifacts, diagnostics,
+                        class_weight_power=0.0):
     """Train the fixed OOF folds once for a champion experiment; never fatal.
 
     Each fold model sees only its own training rows, and its out-of-fold
@@ -550,9 +599,15 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
             fold_ids[fold_positions] = index
             fit_rows = rows[sorted(set(range(len(rows))) - set(fold_positions))]
             eval_rows = rows[fold_positions]
+            fold_weights = None
+            if class_weight_power > 0.0 and kind == "classification":
+                from .algorithms import power_class_weights
+                fold_weights = power_class_weights(labels.iloc[fit_rows], class_weight_power)
             if algorithm == CATBOOST_ALGORITHM:
                 fold_model = constructor(**dict(parameters))
-                fold_model.fit(x.iloc[fit_rows], labels.iloc[fit_rows], cat_features=cat)
+                fold_kwargs = {"sample_weight": fold_weights} if fold_weights is not None else {}
+                fold_model.fit(x.iloc[fit_rows], labels.iloc[fit_rows], cat_features=cat,
+                               **fold_kwargs)
                 if kind == "classification":
                     matrix = align_probability_matrix(
                         np.asarray(fold_model.predict_proba(x.iloc[eval_rows]), dtype="float64"),
@@ -567,7 +622,7 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
                 prep_fold, model_fold, _ = prepare_and_fit(
                     algorithm, kind, dict(parameters), x.iloc[fit_rows], labels.iloc[fit_rows],
                     None, None, x, xt, cat, threads=threads, seed=config["seed"],
-                    optimize_macro_f1=optimize_macro_f1)
+                    optimize_macro_f1=optimize_macro_f1, sample_weight=fold_weights)
                 if kind == "classification":
                     matrix, model_classes = predict_proba_family(
                         algorithm, kind, model_fold, prep_fold.transform(x.iloc[eval_rows]))

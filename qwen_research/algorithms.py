@@ -23,6 +23,11 @@ _OPTIONS = {
                            "values": (None, "Balanced", "SqrtBalanced")},
     "class_weighting": {"task_types": ("classification",),
                         "values": (None, "balanced", "sqrt")},
+    "class_weight_power": {"task_types": ("classification",),
+                           "bounds": (0.0, 1.0)},
+    "feature_blocks": {"task_types": ("regression", "classification"),
+                       "items": ("symmetric_pairs", "panel_target_stats",
+                                 "group_numeric_stats", "missing_group_stats")},
 }
 
 # iterations_key fixes the number of rounds/epochs when refitting on the full
@@ -38,7 +43,7 @@ FAMILIES = {
                    "random_strength": (0., 10., float), "bagging_temperature": (0., 5., float),
                    "rsm": (0.5, 1., float), "border_count": (32, 254, int)},
         "required": ("iterations", "depth", "learning_rate", "l2_leaf_reg"),
-        "options": ("auto_class_weights",)},
+        "options": ("auto_class_weights", "class_weight_power")},
     "lightgbm": {
         "library": "lightgbm", "task_types": ("regression", "classification"),
         "iterations_key": "n_estimators",
@@ -49,7 +54,7 @@ FAMILIES = {
                    "feature_fraction": (0.5, 1.0, float), "bagging_fraction": (0.5, 1.0, float),
                    "reg_lambda": (0.0, 100.0, float)},
         "required": ("n_estimators", "num_leaves", "learning_rate", "min_child_samples"),
-        "options": ("class_weighting",)},
+        "options": ("class_weighting", "class_weight_power")},
     "xgboost": {
         "library": "xgboost", "task_types": ("regression", "classification"),
         "iterations_key": "n_estimators",
@@ -60,7 +65,7 @@ FAMILIES = {
                    "colsample_bytree": (0.5, 1.0, float), "reg_lambda": (0.0, 100.0, float),
                    "min_child_weight": (1, 50, int)},
         "required": ("n_estimators", "max_depth", "learning_rate"),
-        "options": ()},
+        "options": ("class_weight_power",)},
     "hist_gradient_boosting": {
         "library": "sklearn", "task_types": ("regression", "classification"),
         "iterations_key": "max_iter",
@@ -102,7 +107,7 @@ FAMILIES = {
 }
 
 CATBOOST = "catboost"
-GENERIC_OPTIONS = ("add_missing_count", "log_target")
+GENERIC_OPTIONS = ("add_missing_count", "log_target", "feature_blocks")
 _available = {}
 _available_lock = threading.Lock()
 
@@ -160,6 +165,22 @@ def validate_parameters(algorithm, raw, task_type, *, require_full=False):
                 if value is not None and task_type not in spec["task_types"]:
                     raise AlgorithmError(f"Option {key} requires one of {spec['task_types']}")
                 result[key] = value
+            elif "items" in spec:
+                allowed_items = set(spec["items"])
+                if (not isinstance(value, (list, tuple)) or not value
+                        or len(set(value)) != len(value)
+                        or any(item not in allowed_items for item in value)):
+                    raise AlgorithmError(f"Invalid {key}: choose unique blocks from "
+                                         + ", ".join(spec["items"]))
+                result[key] = list(value)
+            elif "bounds" in spec:
+                low, high = spec["bounds"]
+                if (isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(value) or not low <= value <= high):
+                    raise AlgorithmError(f"{key} outside allowed bounds {low}..{high}")
+                if task_type not in spec["task_types"]:
+                    raise AlgorithmError(f"Option {key} requires one of {spec['task_types']}")
+                result[key] = float(value)
             elif type(value) is not bool:
                 raise AlgorithmError(f"Invalid transform option: {key}")
             elif value and task_type not in spec["task_types"]:
@@ -182,7 +203,7 @@ def algorithm_schemas(names=None):
             "task_types": list(family["task_types"]),
         }
         options = {}
-        for key in tuple(family["options"]) + ("add_missing_count", "log_target"):
+        for key in tuple(family["options"]) + GENERIC_OPTIONS:
             options[key] = _OPTIONS[key]
         schema["options"] = options
         schemas[name] = schema
@@ -304,7 +325,8 @@ _PREPROCESSING = {
 }
 
 
-def _fit_lightgbm(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macro_f1):
+def _fit_lightgbm(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macro_f1,
+                  sample_weight=None):
     import lightgbm as lgb
     weights = _class_weights(ytr, params.get("class_weighting")) if kind == "classification" else None
     common = {"n_estimators": params["n_estimators"], "num_leaves": params["num_leaves"],
@@ -318,15 +340,17 @@ def _fit_lightgbm(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macr
     if kind == "classification":
         common["class_weight"] = weights
     model = constructor(**common)
+    fit_common = {"sample_weight": sample_weight} if sample_weight is not None else {}
     if xva is not None:
         model.fit(xtr, ytr, eval_set=[(xva, yva)], eval_metric="l1" if kind == "regression" else None,
-                  callbacks=[lgb.early_stopping(80, verbose=False)])
+                  callbacks=[lgb.early_stopping(80, verbose=False)], **fit_common)
         return model, int(model.best_iteration_) + 1
-    model.fit(xtr, ytr)
+    model.fit(xtr, ytr, **fit_common)
     return model, params["n_estimators"]
 
 
-def _fit_xgboost(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macro_f1):
+def _fit_xgboost(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macro_f1,
+                 sample_weight=None):
     from xgboost import XGBClassifier, XGBRegressor
     common = {"n_estimators": params["n_estimators"], "max_depth": params["max_depth"],
               "learning_rate": params["learning_rate"], "random_state": seed,
@@ -344,12 +368,13 @@ def _fit_xgboost(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macro
         ytr = ytr.map(index)
         yva = yva.map(index) if yva is not None else None
     model = (XGBRegressor if kind == "regression" else XGBClassifier)(**common)
+    fit_common = {"sample_weight": sample_weight} if sample_weight is not None else {}
     if xva is not None:
-        model.fit(xtr, ytr, eval_set=[(xva, yva)], verbose=False)
+        model.fit(xtr, ytr, eval_set=[(xva, yva)], verbose=False, **fit_common)
         best = getattr(model, "best_iteration", None)
         best_iterations = int(best) + 1 if best is not None else params["n_estimators"]
     else:
-        model.fit(xtr, ytr)
+        model.fit(xtr, ytr, **fit_common)
         best_iterations = params["n_estimators"]
     if classes is not None:
         model.automl_classes_ = list(classes)
@@ -514,12 +539,32 @@ _FITTERS = {
 }
 
 
+def power_class_weights(labels, power):
+    """Smoothed class weights (N/(K*N_c))^power per row, normalized to mean 1.
+
+    Power 0.3-0.6 typically recovers recall on rare classes under Macro F1
+    without destroying the dominant classes, unlike full 'balanced' weights.
+    """
+    import numpy as np
+    values = np.asarray([str(value) for value in labels], dtype=object)
+    classes, counts = np.unique(values, return_counts=True)
+    if len(classes) < 2 or counts.max() / max(counts.min(), 1) < 2.2:
+        return None
+    weight_map = {label: float((len(values) / (len(classes) * max(count, 1))) ** power)
+                  for label, count in zip(classes, counts)}
+    weights = np.asarray([weight_map[value] for value in values], dtype="float64")
+    return weights / weights.mean()
+
+
 def prepare_and_fit(algorithm, kind, parameters, x_fit, y_fit, x_valid, y_valid,
-                    x_all, x_test, categorical_columns, *, threads, seed, optimize_macro_f1):
+                    x_all, x_test, categorical_columns, *, threads, seed,
+                    optimize_macro_f1, sample_weight=None):
     """Fit a non-CatBoost family; returns (preprocessor, model, best_iterations).
 
     `parameters` must already be a validated full configuration; transform
-    options (add_missing_count/log_target) are handled by the caller.
+    options (add_missing_count/log_target/feature_blocks) are handled by the
+    caller. `sample_weight` (per-fit-row, from class_weight_power) is applied
+    by families that support it and ignored elsewhere.
     """
     if algorithm not in _FITTERS:
         raise AlgorithmError(algorithm + " is not a generic registered family")
@@ -527,8 +572,14 @@ def prepare_and_fit(algorithm, kind, parameters, x_fit, y_fit, x_valid, y_valid,
         x_fit, (x_all, x_test))
     xtr = prep.transform(x_fit)
     xva = prep.transform(x_valid) if x_valid is not None else None
-    model, best_iterations = _FITTERS[algorithm](kind, xtr, y_fit, xva, y_valid,
-                                                 parameters, threads, seed, optimize_macro_f1)
+    fitter = _FITTERS[algorithm]
+    if algorithm in ("lightgbm", "xgboost"):
+        model, best_iterations = fitter(kind, xtr, y_fit, xva, y_valid,
+                                        parameters, threads, seed, optimize_macro_f1,
+                                        sample_weight=sample_weight)
+    else:
+        model, best_iterations = fitter(kind, xtr, y_fit, xva, y_valid,
+                                        parameters, threads, seed, optimize_macro_f1)
     return prep, model, best_iterations
 
 

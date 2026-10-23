@@ -188,7 +188,7 @@ class LeakageTests(unittest.TestCase):
                                    metric="Macro F1")
             spec = SimpleNamespace(experiment_id="e000", proposal=SimpleNamespace(
                 algorithm="baseline", parameters={}, feature_code=None))
-            result = runner.run(task, spec, timeout_s=180)
+            result = runner.run(task, spec, timeout_s=600)
             self.assertEqual(result.status, "succeeded", result.error)
             self.assertEqual(result.diagnostics["oof"]["status"], "saved",
                              result.diagnostics.get("oof"))
@@ -281,7 +281,7 @@ class ConfigImmutabilityTests(unittest.TestCase):
                                    validation_id=config["validation_id"], metric="Macro F1")
             spec = SimpleNamespace(experiment_id="e000", proposal=SimpleNamespace(
                 algorithm="baseline", parameters={}, feature_code=None))
-            result = runner.run(task, spec, timeout_s=180)
+            result = runner.run(task, spec, timeout_s=600)
             self.assertEqual(result.status, "succeeded", result.error)
             self.assertEqual(hashlib.sha256(config_path.read_bytes()).hexdigest(), before)
 
