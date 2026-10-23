@@ -147,13 +147,13 @@ def build_curriculum(task_type: str, allowed) -> list:
     from .algorithms import validate_parameters
     presets = {
         "classification": [
-            ("catboost", {"iterations": 2000, "depth": 8, "learning_rate": 0.05,
-                          "l2_leaf_reg": 3.0, "add_missing_count": True,
-                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),
             ("lightgbm", {"n_estimators": 2500, "num_leaves": 127, "learning_rate": 0.03,
                           "min_child_samples": 20, "feature_fraction": 0.7,
                           "bagging_fraction": 0.8, "reg_lambda": 5.0,
                           "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.35}),
+            ("catboost", {"iterations": 1500, "depth": 8, "learning_rate": 0.05,
+                          "l2_leaf_reg": 3.0, "add_missing_count": True,
+                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),
             ("xgboost", {"n_estimators": 2000, "max_depth": 8, "learning_rate": 0.04,
                          "subsample": 0.8, "colsample_bytree": 0.7,
                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),

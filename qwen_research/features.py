@@ -210,7 +210,26 @@ def build_feature_frame(train: pd.DataFrame, test: pd.DataFrame, y: pd.Series,
         numeric_columns = _numeric_columns(x)
         preliminary = _entity_key(x, time_column)
         stable = _stable_numeric_columns(x, preliminary, numeric_columns)
-        key_train = _entity_key(x, time_column, stable)
+        # Second pass: object dimensions often only become constant inside the
+        # refined key (many distinct buildings share a coarse category), so
+        # re-test the remaining numerics against it and keep the refinement
+        # only when repeated entities survive.
+        remaining = [name for name in numeric_columns
+                     if name not in stable and name != time_column]
+        refined_key = _entity_key(x, time_column, stable)
+        stable_second = _stable_numeric_columns(x, refined_key, remaining)
+        if stable_second:
+            candidate_key = _entity_key(x, time_column, stable + stable_second)
+            candidate_fraction = 1.0 - candidate_key.nunique() / max(len(candidate_key), 1)
+            current_fraction = 1.0 - refined_key.nunique() / max(len(refined_key), 1)
+            if candidate_fraction >= _PANEL_MIN_DUPLICATE_FRACTION:
+                stable = stable + stable_second
+                key_train = candidate_key
+                info["panel_refined_numeric_columns"] = stable_second
+            else:
+                key_train = refined_key
+        else:
+            key_train = refined_key
         key_test = _entity_key(xt, time_column, stable)
         duplicate_fraction = 1.0 - key_train.nunique() / max(len(key_train), 1)
         info["panel_duplicate_fraction"] = round(float(duplicate_fraction), 4)
