@@ -878,4 +878,34 @@ production solution.py завершился с кодом 0: RMSE 43.52146190406
 REPORT.md. Production-код не редактировался. Ограничения: Python audit hook не
 заменяет OS network sandbox; Linux/Python 3.12, живой прокси и Boosters не проверены.
 Оставшиеся действия: исправления замечаний других веток, повторное ревью/merge.
-=======
+
+## Запись 014 от 2026-10-22 — Этап 5: граф StateGraph и логика Агента 3
+
+**Задача:** реализовать этап 5 плана миграции — декларативную сборку цикла AutoResearch на StateGraph (Dual-Runtime: langgraph при наличии, иначе встроенный совместимый движок) с логикой Агента 3 поверх существующих компонентов.
+
+**Реализовано:**
+- qwen_research/mas_graph.py: граф ВХОД -> baseline (Агент 2) -> критик (Агент 3) <-> тренер (Агент 2) -> ВЫХОД; условные рёбра (execute/reask/finish после критика; critic/finish после тренера).
+- Узлы оборачивают фактический код: baseline Hypothesis + ExperimentRunner.run, QwenPlanner.propose, SubmissionPublisher (публикация чемпиона только при реальном улучшении, атомарно).
+- Сохранены инварианты ResearchController: baseline до первого вызова LLM; ограниченные повторные запросы при невалидном JSON (max_format_repairs); отказ от дубликатов гипотез с лимитом max_duplicate_proposals; жёсткий дедлайн (total - reserve) и лимит экспериментов; журнал Journal.
+- Dual-Runtime StateGraph: try-import langgraph, fallback-движок с редьюсером experiment_journal (operator.add).
+
+**Основные файлы:** qwen_research/mas_graph.py (новый), tests/test_mas_graph.py (новый).
+
+**Проверено (pytest tests/test_mas_graph.py): 10 passed, 1 skipped** (skip = langgraph не установлен в окружении, fallback-ветка покрыта). Сценарии: baseline раньше LLM; накопление журнала; публикация только при улучшении; повторная публикация чемпиона; лимит экспериментов; дедлайн; дубликаты; bounded repair; отказавший baseline не роняет цикл.
+
+**Регресс:** pytest tests/ — 5 failed / 119 passed. Те же 5 тестов падают на main без моих изменений (symlink/FIFO и архивная проверка — проблемы окружения Windows), к этапу 5 не относятся.
+
+**Ограничения / не проверено:** реальный API Qwen и реальное обучение в графе не запускались — только stub-компоненты в tests/; интеграция mas_graph в solution.py/run_local.py (замена ResearchController) не выполнялась — контроллер остаётся рабочим оркестратором по умолчанию; ветка langgraph не покрыта тестами в этом окружении.
+
+## Запись 015 от 2026-10-22 — Этап 5: проверка ветки langgraph и исправления совместимости
+
+**Задача:** проверить langgraph-ветку mas_graph (пакет langgraph==0.6.7 зафиксирован в requirements.txt, включая ветку feature/etap4-validation-metrics) и исправить обнаруженные несовместимости с настоящим langgraph.
+
+**Выявлено и исправлено в qwen_research/mas_graph.py:**
+- Схема состояния Dict[str, Any] заменена на TypedDict с явными ключами: настоящий langgraph теряет необъявленные ключи состояния.
+- Мутации скаляров внутри узлов теперь возвращаются как обновления каналов (_scalar_updates): в langgraph присваивания в dict узла не сохраняются между узлами.
+- Маршрутизаторы больше не мутируют состояние (finish_reason переносён в trainer_node); реестр proposals возвращается в канал и защищён от None.
+
+**Проверено:** pytest tests/test_mas_graph.py — 11 passed, 0 skipped (langgraph==0.6.7 установлен локально; ранее skip-тест test_langgraph_engine_if_available теперь выполняется и проходит). Регресс pytest tests/: 120 passed, 5 failed — те же предсуществующие падения окружения Windows, что и на main.
+
+**Ограничения:** mas_graph по-прежнему не подключён как основной оркестратор (ResearchController остаётся по умолчанию) — по оценке это отдельный интеграционный шаг, блокеров не выявлено.
