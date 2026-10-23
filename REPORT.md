@@ -1089,4 +1089,4 @@ requirements.txt, поэтому ожидается поведение преж�
 записью после отправки.
 
 **Файл к отправке:** `dist/alfa-automl-v3.zip`, SHA256 в
-`dist/alfa-automl-v3.zip.manifest.json`.
+`dist/alfa-automl-v3.manifest.json`.
