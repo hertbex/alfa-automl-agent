@@ -19,6 +19,7 @@ from .algorithms import FAMILIES as ALGORITHM_FAMILIES, algorithm_schemas, avail
 from .preflight import write_config
 from .submission import PredictionRule, SubmissionPublisher, SubmissionSchema, inspect_submission
 from .tabular import DEFAULT_PARAMETERS, DataError, TabularRunner, load_frames, prepare_data
+from .metrics import METRICS, submission_schema
 
 
 def main(argv=None):
@@ -26,6 +27,9 @@ def main(argv=None):
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--task-type", choices=("regression", "classification"), required=True)
+    parser.add_argument('--metric', choices=tuple(METRICS))
+    parser.add_argument('--output-contract', type=Path)
+    parser.add_argument('--positive-class', help='Required for single probability output with non-0/1 labels')
     parser.add_argument("--seconds", type=float, default=1800)
     parser.add_argument("--max-experiments", type=int, default=5)
     parser.add_argument("--threads", type=int, default=8)
@@ -54,17 +58,19 @@ def main(argv=None):
     config_path = run / "data-config.json"
     print("REAL RUN", run, flush=True)
     config = prepare_data(args.data, args.target, args.task_type, config_path,
-        group_column=args.group_column, time_column=args.time_column)
+        group_column=args.group_column, time_column=args.time_column, metric=args.metric,
+        contract=json.loads(args.output_contract.read_text()) if args.output_contract else None,
+        positive_class=args.positive_class)
     baseline_parameters = dict(DEFAULT_PARAMETERS)
-    if args.adaptive_baseline and args.task_type == "classification":
+    if args.adaptive_baseline and args.task_type == "classification" and config['metric'] == 'Macro F1':
         counts = config["feature_summary"]["target_summary_development_only"]["class_counts"]
         if max(counts.values()) / min(counts.values()) >= 10:
             baseline_parameters["auto_class_weights"] = "SqrtBalanced"
         config["baseline_parameters"] = baseline_parameters
         config["optimize_macro_f1"] = True
         atomic_json(config_path, config)
-    metric = "RMSE" if args.task_type == "regression" else "Macro F1"
-    directions = "minimize" if args.task_type == "regression" else "maximize"
+    metric = config['metric']
+    directions = METRICS[metric][1]
     # Only families whose library imports in this environment are offered.
     allowed = tuple(name for name in available_algorithms()
                     if args.task_type in ALGORITHM_FAMILIES[name]["task_types"])
@@ -83,10 +89,7 @@ def main(argv=None):
             "schema_note": "For the chosen algorithm return every required key and only keys from "
                            "bounds/options; unknown or out-of-bounds parameters are rejected."})
     _, _, _, _, y, _ = load_frames(config)
-    rule = PredictionRule("number") if args.task_type == "regression" else PredictionRule("label", tuple(sorted(y.unique())))
-    schema = SubmissionSchema.from_sample(args.data / "sample_submission.csv",
-        id_columns=tuple(c for c in __import__("pandas").read_csv(args.data / "sample_submission.csv", nrows=0).columns
-                         if c != args.target), rules={args.target: rule})
+    schema = submission_schema(args.data / 'sample_submission.csv', config, sorted(y.unique()))
     write_config(schema, task.task_id, run / "preflight-config.json")
     runner = TabularRunner(config_path, run / "experiments", threads=args.threads, memory_gb=args.memory_gb,
                            baseline_from=args.baseline_from)
@@ -124,6 +127,8 @@ def main(argv=None):
     final["elapsed_s"] = round(time.monotonic() - started, 3)
     atomic_json(run / "publications.json", publications)
     atomic_json(run / "result.json", final)
+    from .run_summary import write_summary
+    write_summary(run)
     print("FINISHED", summary.reason, "best", summary.best_result.score if summary.best_result else None,
           "audit", final["audit"].get("score") if final["audit"] else None, flush=True)
     print("RESULT", run / "result.json", flush=True)

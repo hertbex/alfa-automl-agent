@@ -12,6 +12,8 @@ import time
 
 from .journal import atomic_json
 from .tabular import DataError
+from .metrics import METRICS, detect_metric, output_contract
+from .dictionary import read_dictionary
 
 
 def discover_task(task_path):
@@ -50,20 +52,37 @@ def discover_task(task_path):
         raise DataError('Need exactly one target column present only in train')
     target = targets[0]
     sample_columns = pd.read_csv(selected['sample_submission.csv'], nrows=0).columns.tolist()
-    if target not in sample_columns or len(sample_columns) != 2:
-        raise DataError('Currently supported: one ID and one target output column')
-    # Read the metric section, not incidental mentions of supplementary metrics.
-    section = re.split(r'(?im)^##\s+(?:формат|output)', text)[0]
-    if re.search(r'(?i)RMSE', section) and not re.search(r'(?i)Macro\s*F1', section):
-        kind, metric = 'regression', 'RMSE'
-    elif re.search(r'(?i)Macro\s*F1|average\s*=\s*[\'"]macro', section):
-        kind, metric = 'classification', 'Macro F1'
-    else:
-        raise DataError('Task metric is unsupported or ambiguous; expected RMSE or Macro F1')
+    try:
+        metric = detect_metric(text)
+        kind = METRICS[metric][0]
+        classes = (pd.read_csv(selected['train.csv'], usecols=[target], dtype=str)[target].dropna().unique()
+                   if METRICS[metric][2] == 'probability' else ())
+        positive = re.search(r'(?im)^\s*(?:positive_class|positive class|положительный класс)\s*[:=]\s*[`\'"]?([^`\'"\n]+)', text)
+        contract = output_contract(sample_columns, test_columns, target, kind, metric, classes,
+                                   positive.group(1).strip() if positive else None)
+    except ValueError as exc:
+        raise DataError(str(exc)) from None
+    dictionaries = []
+    for reference in references:
+        if Path(reference).name == 'data_dictionary.csv':
+            candidate = (root/reference).resolve()
+            if not candidate.is_relative_to(root):
+                raise DataError('Data dictionary path escapes task directory')
+            if candidate.is_file() and candidate not in dictionaries:
+                dictionaries.append(candidate)
+    if len(dictionaries) > 1:
+        raise DataError('Ambiguous supplied data dictionary')
+    dictionary = dictionaries[0] if dictionaries else selected['train.csv'].parent/'data_dictionary.csv'
+    dictionary_summary = None
+    if dictionary.is_file():
+        if not dictionary.resolve().is_relative_to(root):
+            raise DataError('Data dictionary path escapes task directory')
+        dictionary_summary = read_dictionary(dictionary, set(train_columns))
+        selected['data_dictionary.csv'] = dictionary
     # No target names, dataset identities or learned parameters are hardcoded.
     return {'task_file': str(path), 'task_type': kind, 'metric': metric,
             'target': target, 'files': {k:str(v) for k,v in selected.items()},
-            'id_columns':[c for c in sample_columns if c != target]}
+            **contract, 'dictionary_summary': dictionary_summary}
 
 
 def run_task(task_file, seconds, experiments):
@@ -94,11 +113,11 @@ def run_task(task_file, seconds, experiments):
     if remaining < 120:
         raise DataError('Not enough time left to train safely')
     code = train(['--data',str(data),'--target',spec['target'],
-        '--task-type',spec['task_type'],'--seconds',str(remaining),
+        '--task-type',spec['task_type'],'--metric',spec['metric'],'--seconds',str(remaining),
         '--max-experiments',str(experiments),'--threads','8',
         '--output',str(workspace/'runs'),'--task-description',str(path),
         '--published-output',str(root/'submission.csv'),'--skip-audit',
-        '--adaptive-baseline'])
+        '--adaptive-baseline', '--output-contract',str(workspace/'platform-spec.json')])
     if code:
         raise RuntimeError('No successful trained model')
 
