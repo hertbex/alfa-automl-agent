@@ -354,6 +354,33 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(runner.calls[2][0].repair_of)
         self.assertEqual(summary.best_result.score, 9)
 
+    def test_baseline_failure_triggers_fallback_callback_once_at_iteration_zero(self):
+        fired = []
+        runner = Runner("fail", "fail", 9)
+        transport = Transport(proposal(4), proposal(5), STOP)
+        planner = QwenPlanner(client(transport, self.clock))
+        control = ResearchController(planner, runner, run_directory=Path(self.directory.name),
+            limits=ResearchLimits(total_seconds=100, reserve_seconds=10), clock=self.clock,
+            on_baseline_failed=lambda: fired.append(1))
+        summary = control.run(task())
+        self.assertEqual(fired, [1])
+        self.assertEqual(summary.best_result.score, 9)
+        events = [json.loads(line) for line in
+                  (Path(summary.run_directory) / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(e["event"] == "baseline_fallback_published" for e in events))
+
+    def test_baseline_success_does_not_trigger_fallback_callback(self):
+        fired = []
+        runner = Runner(10)
+        transport = Transport(STOP)
+        planner = QwenPlanner(client(transport, self.clock))
+        control = ResearchController(planner, runner, run_directory=Path(self.directory.name),
+            limits=ResearchLimits(total_seconds=100, reserve_seconds=10), clock=self.clock,
+            on_baseline_failed=lambda: fired.append(1))
+        summary = control.run(task())
+        self.assertEqual(fired, [])
+        self.assertEqual(summary.best_result.score, 10)
+
     def test_zero_repairs_does_not_mark_an_experiment_as_repair(self):
         runner = Runner("fail", 9)
         self.run_research(runner, Transport(proposal(), STOP), max_repairs_per_experiment=0)

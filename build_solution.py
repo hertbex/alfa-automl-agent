@@ -15,7 +15,7 @@ class FlatImports(ast.NodeTransformer):
             node.level=0
         return node
 
-def build(source, requirements, output, *, seconds=10500, experiments=20):
+def build(source, requirements, output, *, seconds=10740, experiments=20):
     if not 150 <= seconds <= 10740 or not 1 <= experiments <= 30:
         raise ValueError('Invalid execution budget')
     entry='from automl_platform_entry import main\nif __name__ == "__main__":\n    raise SystemExit(main(default_seconds='+repr(seconds)+', default_experiments='+repr(experiments)+'))\n'
@@ -23,7 +23,7 @@ def build(source, requirements, output, *, seconds=10500, experiments=20):
              'requirements.txt':Path(requirements).read_bytes()}
     for path in (Path(source)/'qwen_research').glob('*.py'):
         if path.name=='__init__.py':continue
-        tree=FlatImports().visit(ast.parse(path.read_text()))
+        tree=FlatImports().visit(ast.parse(path.read_text(encoding='utf-8')))
         code=ast.unparse(ast.fix_missing_locations(tree))+'\n'
         compile(code,path.name,'exec')
         members['automl_'+path.name]=code.encode()
@@ -43,7 +43,7 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--requirements',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
-    parser.add_argument('--seconds',type=int,default=10500)
+    parser.add_argument('--seconds',type=int,default=10740)
     parser.add_argument('--experiments',type=int,default=20)
     args=parser.parse_args()
     print(json.dumps(build(Path(__file__).resolve().parent,args.requirements,args.output,seconds=args.seconds,experiments=args.experiments),indent=2))

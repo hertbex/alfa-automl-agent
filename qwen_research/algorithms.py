@@ -559,25 +559,39 @@ def predict_family(algorithm, kind, model, matrix):
     return np.asarray(prediction, dtype="float64").reshape(-1)
 
 
-def predict_proba_family(algorithm, model, matrix):
-    """Return probabilities and their declared class order for every family."""
+def predict_proba_family(algorithm, kind, model, matrix):
+    """Matrix -> (class-probability matrix, class list in column order).
+
+    Probabilities feed ROC-AUC/LogLoss scoring, OOF storage and ensembling.
+    Column order is always reported explicitly and must be aligned through
+    metrics.align_probability_matrix before mixing with other models.
+    """
     import numpy as np
-    if algorithm == 'mlp_torch':
+    if kind != "classification":
+        raise AlgorithmError("Probability predictions require a classification task")
+    if algorithm == "mlp_torch":
         import torch
-        network = _MLP.build(model['config'])
-        network.load_state_dict(model['state'])
+        network = _MLP.build(model["config"])
+        network.load_state_dict(model["state"])
         network.eval()
         outputs = []
         with torch.no_grad():
-            features = torch.as_tensor(np.array(matrix, dtype='float32'))
+            features = torch.as_tensor(np.array(matrix, dtype="float32"))
             for start in range(0, len(features), 4096):
-                outputs.append(torch.softmax(network(features[start:start+4096]), dim=1).numpy())
-        return np.concatenate(outputs), [str(c) for c in model['classes']]
-    probabilities = model.predict_proba(matrix)
-    classes = getattr(model, 'automl_classes_', None)
+                outputs.append(network(features[start:start + 4096]).numpy())
+        raw = np.concatenate([output.reshape(len(output), -1) for output in outputs], axis=0)
+        shifted = raw - raw.max(axis=1, keepdims=True)
+        weights = np.exp(shifted)
+        return weights / weights.sum(axis=1, keepdims=True), [str(value) for value in model["classes"]]
+    if not hasattr(model, "predict_proba"):
+        raise AlgorithmError(algorithm + " does not expose a probability output")
+    probabilities = np.asarray(model.predict_proba(matrix), dtype="float64")
+    classes = getattr(model, "automl_classes_", None)
     if classes is None:
-        classes = model.classes_
-    return probabilities, [str(c) for c in classes]
+        classes = getattr(model, "classes_", None)
+    if classes is None:
+        classes = list(range(probabilities.shape[1]))
+    return probabilities, [str(value) for value in classes]
 
 
 class TabularBundle:
@@ -597,15 +611,23 @@ class TabularBundle:
 
     @property
     def classes_(self):
+        """sklearn-style alias for the saved class list."""
         return self.classes
 
-    def predict_proba(self, frame, **kwargs):
-        return predict_proba_family(self.algorithm, self.model,
-                                   self.prep.transform(frame[self.feature_columns]))[0]
-
-    def predict(self, frame, **kwargs):
+    def predict(self, frame):
         matrix = self.prep.transform(frame[self.feature_columns])
         return predict_family(self.algorithm, self.task_type, self.model, matrix)
+
+    def predict_proba(self, frame):
+        """Frame -> (class-probability matrix, classes in bundle column order)."""
+        matrix = self.prep.transform(frame[self.feature_columns])
+        probabilities, classes = predict_proba_family(self.algorithm, self.task_type,
+                                                      self.model, matrix)
+        from .metrics import align_probability_matrix
+        if self.classes:
+            probabilities = align_probability_matrix(probabilities, classes, self.classes)
+            return probabilities, list(self.classes)
+        return probabilities, classes
 
 
 def save_model_bundle(path, *, algorithm, task_type, prep, model, classes, feature_columns,

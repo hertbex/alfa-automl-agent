@@ -6,11 +6,11 @@ from .journal import Redactor, atomic_json
 
 def summarize_run(directory):
     root = Path(directory).resolve()
-    config = json.loads((root/'data-config.json').read_text())
-    final = json.loads((root/'result.json').read_text()) if (root/'result.json').is_file() else None
+    config = json.loads((root/'data-config.json').read_text(encoding="utf-8"))
+    final = json.loads((root/'result.json').read_text(encoding="utf-8")) if (root/'result.json').is_file() else None
     events, incomplete = [], 0
     for path in sorted((root/'journals').rglob('events.jsonl')):
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8").splitlines():
             try:
                 events.append(json.loads(line))
             except ValueError:

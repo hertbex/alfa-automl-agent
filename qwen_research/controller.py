@@ -35,12 +35,14 @@ class ResearchController:
     def __init__(self, planner: QwenPlanner, runner: ExperimentRunner, *,
                  run_directory: Path, limits: Optional[ResearchLimits] = None,
                  on_accept: Optional[Callable[[ExperimentSpec, ExperimentResult], None]] = None,
+                 on_baseline_failed: Optional[Callable[[], None]] = None,
                  clock: Callable = time.monotonic):
         self.planner = planner
         self.runner = runner
         self.run_directory = Path(run_directory)
         self.limits = limits or ResearchLimits()
         self.on_accept = on_accept
+        self.on_baseline_failed = on_baseline_failed
         self.clock = clock
 
     def run(self, task: TaskSpec) -> ResearchSummary:
@@ -149,11 +151,24 @@ class ResearchController:
         # It is intentionally executed before the first API request.
         baseline = Hypothesis("Быстрый baseline", "Нужен первый измеренный результат",
             "Получить рабочую точку отсчёта", "baseline", {}, "Первый валидный результат")
+        baseline_fallback_done = False
         try:
             result = execute(ExperimentSpec("e000", baseline))
             if result is None:
                 reason = "evaluation_contract_error"
             else:
+                # Iteration zero must leave a correct submission.csv even when the
+                # baseline itself fails: the runtime publishes a real constant
+                # predictor through the same validated atomic pipeline, and any
+                # later champion replaces it.
+                if result.status != "succeeded" and not baseline_fallback_done:
+                    baseline_fallback_done = True
+                    if self.on_baseline_failed is not None:
+                        try:
+                            self.on_baseline_failed()
+                            journal.event("baseline_fallback_published", experiment_id="e000")
+                        except Exception as exc:
+                            journal.event("fallback_failed", error=f"{type(exc).__name__}: {exc}")
                 pending_repair = None
                 repair_count = 0
                 if result.status != "succeeded" and self.limits.max_repairs_per_experiment:

@@ -12,8 +12,6 @@ import time
 
 from .journal import atomic_json
 from .tabular import DataError
-from .metrics import METRICS, detect_metric, output_contract
-from .dictionary import read_dictionary
 
 
 def discover_task(task_path):
@@ -52,37 +50,44 @@ def discover_task(task_path):
         raise DataError('Need exactly one target column present only in train')
     target = targets[0]
     sample_columns = pd.read_csv(selected['sample_submission.csv'], nrows=0).columns.tolist()
+    if target not in sample_columns or len(sample_columns) != 2:
+        raise DataError('Currently supported: one ID and one target output column')
+    # Read the metric section, not incidental mentions of supplementary metrics.
+    from .metrics import MetricError, resolve_metric_from_text
     try:
-        metric = detect_metric(text)
-        kind = METRICS[metric][0]
-        classes = (pd.read_csv(selected['train.csv'], usecols=[target], dtype=str)[target].dropna().unique()
-                   if METRICS[metric][2] == 'probability' else ())
-        positive = re.search(r'(?im)^\s*(?:positive_class|positive class|положительный класс)\s*[:=]\s*[`\'"]?([^`\'"\n]+)', text)
-        contract = output_contract(sample_columns, test_columns, target, kind, metric, classes,
-                                   positive.group(1).strip() if positive else None)
-    except ValueError as exc:
+        detected = resolve_metric_from_text(text)
+    except MetricError as exc:
         raise DataError(str(exc)) from None
-    dictionaries = []
-    for reference in references:
-        if Path(reference).name == 'data_dictionary.csv':
-            candidate = (root/reference).resolve()
-            if not candidate.is_relative_to(root):
-                raise DataError('Data dictionary path escapes task directory')
-            if candidate.is_file() and candidate not in dictionaries:
-                dictionaries.append(candidate)
-    if len(dictionaries) > 1:
-        raise DataError('Ambiguous supplied data dictionary')
-    dictionary = dictionaries[0] if dictionaries else selected['train.csv'].parent/'data_dictionary.csv'
+    kind, metric = detected['task_type'], detected['metric']
+    # Optional supplied data dictionary: bounded, redacted planner context.
     dictionary_summary = None
-    if dictionary.is_file():
-        if not dictionary.resolve().is_relative_to(root):
-            raise DataError('Data dictionary path escapes task directory')
-        dictionary_summary = read_dictionary(dictionary, set(train_columns))
-        selected['data_dictionary.csv'] = dictionary
+    dictionary = []
+    for reference in references:
+        if Path(reference).name != 'data_dictionary.csv':
+            continue
+        candidate = (root / reference).resolve()
+        if not candidate.is_relative_to(root):
+            raise DataError('Task data path escapes task directory')
+        if candidate.is_file() and candidate not in dictionary:
+            dictionary.append(candidate)
+    if not dictionary and (root/'data_dictionary.csv').is_file():
+        dictionary = [(root/'data_dictionary.csv').resolve()]
+    if not dictionary:
+        dictionary = [p.resolve() for p in root.rglob('data_dictionary.csv')
+                      if '.automl' not in p.parts and not p.is_symlink()]
+    if len(dictionary) > 1:
+        raise DataError('Ambiguous supplied file: data_dictionary.csv')
+    if dictionary:
+        from .dictionary import read_dictionary
+        selected['data_dictionary.csv'] = dictionary[0]
+        dictionary_summary = read_dictionary(dictionary[0], set(train_columns))
     # No target names, dataset identities or learned parameters are hardcoded.
-    return {'task_file': str(path), 'task_type': kind, 'metric': metric,
+    spec = {'task_file': str(path), 'task_type': kind, 'metric': metric,
             'target': target, 'files': {k:str(v) for k,v in selected.items()},
-            **contract, 'dictionary_summary': dictionary_summary}
+            'id_columns':[c for c in sample_columns if c != target]}
+    if dictionary_summary is not None:
+        spec['dictionary_summary'] = dictionary_summary
+    return spec
 
 
 def run_task(task_file, seconds, experiments):
@@ -117,12 +122,12 @@ def run_task(task_file, seconds, experiments):
         '--max-experiments',str(experiments),'--threads','8',
         '--output',str(workspace/'runs'),'--task-description',str(path),
         '--published-output',str(root/'submission.csv'),'--skip-audit',
-        '--adaptive-baseline', '--output-contract',str(workspace/'platform-spec.json')])
+        '--adaptive-baseline'])
     if code:
         raise RuntimeError('No successful trained model')
 
 
-def main(argv=None, *, default_seconds=10500, default_experiments=20):
+def main(argv=None, *, default_seconds=10740, default_experiments=20):
     for name in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS'):
         os.environ[name]='8'
     parser = argparse.ArgumentParser(description=__doc__)

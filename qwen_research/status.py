@@ -10,17 +10,17 @@ def read_status(directory):
         raise ValueError("Not a local training run: data-config.json is missing")
     final = root / "result.json"
     if final.exists():
-        result = json.loads(final.read_text())
+        result = json.loads(final.read_text(encoding="utf-8"))
         research = result["research"]
         additional = root / "audit-recheck.json"
         return {"run": str(root), "status": "finished", "reason": research["reason"],
                 "best": research["best_result"], "audit": result["audit"],
-                "additional_audit_after_run": json.loads(additional.read_text()) if additional.exists() else None,
+                "additional_audit_after_run": json.loads(additional.read_text(encoding="utf-8")) if additional.exists() else None,
                 "usage": research["llm_usage"], "elapsed_s": result["elapsed_s"]}
     champions = list((root / "journals").rglob("champion.json"))
-    champion = json.loads(champions[0].read_text()) if champions else None
+    champion = json.loads(champions[0].read_text(encoding="utf-8")) if champions else None
     progress = sorted((root / "experiments").glob("*/progress.json"), key=lambda p: p.stat().st_mtime)
-    latest = json.loads(progress[-1].read_text()) if progress else None
+    latest = json.loads(progress[-1].read_text(encoding="utf-8")) if progress else None
     usage = None
     last_event = None
     for events in (root / "journals").rglob("events.jsonl"):

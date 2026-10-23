@@ -9,7 +9,6 @@ from pathlib import Path
 
 from .submission import PredictionRule, SubmissionSchema, inspect_submission
 from .tabular import DataError
-from .metrics import fill_predictions, submission_schema
 
 
 def predict_saved(model_directory, test_path, sample_path, output_path, *, threads=8,
@@ -21,7 +20,7 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
     if not 1 <= threads <= 8:
         raise DataError("Use 1..8 threads")
     directory = Path(model_directory).resolve()
-    metadata = json.loads((directory / "model-metadata.json").read_text())
+    metadata = json.loads((directory / "model-metadata.json").read_text(encoding="utf-8"))
     target = target or metadata.get("target")
     task_type = task_type or metadata.get("task_type")
     if not target or task_type not in ("regression", "classification"):
@@ -29,9 +28,9 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
     if metadata.get("target", target) != target or metadata.get("task_type", task_type) != task_type:
         raise DataError("Target/task type conflict with model metadata")
     sample = pd.read_csv(sample_path, dtype=str, keep_default_na=False)
-    if len(sample.columns) < 2:
+    if target not in sample or len(sample.columns) < 2:
         raise DataError("Template needs target and ID columns")
-    ids = metadata.get("id_columns", [c for c in sample if c != target])
+    ids = [c for c in sample if c != target]
     frame = pd.read_csv(test_path, dtype={c: str for c in ids})
     if any(c not in frame for c in ids) or not sample[ids].equals(frame[ids]):
         raise DataError("Test IDs and order must match the template")
@@ -51,13 +50,20 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         x[generated] = x.isna().sum(axis=1)
     x = x[columns]
     algorithm = metadata.get("algorithm", "catboost")
+    metric = metadata.get("metric")
+    probabilities = None
     if algorithm == "catboost":
         model_file = directory / "model.cbm"
         model = (CatBoostRegressor if task_type == "regression" else CatBoostClassifier)()
         model.load_model(str(model_file))
         if list(model.feature_names_) != columns:
             raise DataError("Model feature names conflict with metadata")
-        classes = [str(value) for value in model.classes_] if task_type == "classification" else None
+        if task_type == "classification" and metric and metadata.get("output_format") == "probability":
+            probabilities = np.asarray(model.predict_proba(x), dtype="float64")
+            classes = [str(value) for value in model.classes_]
+        else:
+            predictions = model.predict(x, thread_count=threads).reshape(-1)
+            classes = [str(value) for value in model.classes_] if task_type == "classification" else None
         source = "saved_real_catboost_model"
     else:
         import joblib
@@ -66,12 +72,32 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         if (not hasattr(bundle, "predict") or getattr(bundle, "algorithm", None) != algorithm
                 or bundle.task_type != task_type or list(bundle.feature_columns) != columns):
             raise DataError("Saved model bundle conflicts with metadata")
-        classes = bundle.classes
+        if task_type == "classification" and metric and metadata.get("output_format") == "probability":
+            probabilities, classes = bundle.predict_proba(x)
+        else:
+            predictions = bundle.predict(x).reshape(-1)
+            classes = bundle.classes
         source = "saved_real_model_" + algorithm
-    effective = dict(metadata, target=target, task_type=task_type, id_columns=ids)
-    estimator = model if algorithm == "catboost" else bundle
-    sample = fill_predictions(sample, estimator, x, effective, threads=threads)
-    schema = submission_schema(sample_path, effective, classes or ())
+    if metadata.get("log_target"):
+        if task_type != "regression":
+            raise DataError("log_target is only valid for regression")
+        predictions = np.expm1(predictions)
+    if task_type == "classification":
+        if not classes:
+            raise DataError("Classification metadata needs the trained class list")
+        if probabilities is None:
+            predictions = predictions.astype(str)
+    if probabilities is not None:
+        from .metrics import align_probability_matrix, final_prediction_values
+        probabilities = align_probability_matrix(probabilities, classes, sorted(classes))
+        predictions = final_prediction_values(metric, sorted(classes), probabilities=probabilities)
+    sample[target] = predictions
+    if probabilities is not None:
+        rule = PredictionRule("probability")
+    else:
+        rule = PredictionRule("number") if task_type == "regression" else PredictionRule(
+            "label", tuple(str(c) for c in classes))
+    schema = SubmissionSchema.from_sample(sample_path, id_columns=tuple(ids), rules={target: rule})
     output = Path(output_path).resolve()
     if output.suffix.lower() != ".csv":
         raise DataError("Prediction output must be a .csv file")
@@ -105,15 +131,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.run:
-            config = json.loads((args.run / "data-config.json").read_text())
+            config = json.loads((args.run / "data-config.json").read_text(encoding="utf-8"))
             final = args.run / "result.json"
             if final.exists():
-                best = json.loads(final.read_text())["research"]["best_result"]
+                best = json.loads(final.read_text(encoding="utf-8"))["research"]["best_result"]
             else:
                 champions = list((args.run / "journals").rglob("champion.json"))
                 if not champions:
                     raise DataError("This run has no saved champion yet")
-                best = json.loads(champions[0].read_text())["result"]
+                best = json.loads(champions[0].read_text(encoding="utf-8"))["result"]
             if not best:
                 raise DataError("This run has no successful model")
             args.model_directory = Path(best["artifacts"]["model"]).parent
