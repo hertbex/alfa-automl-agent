@@ -1,7 +1,8 @@
 """Isolated guard tests; fixtures here are not evidence of model quality."""
-import unittest
 import json
+import os
 import tempfile
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -91,6 +92,54 @@ class LocalTrainingGuards(unittest.TestCase):
 
     def test_cache_requires_original_training_parameters(self):
         self.assertIn("original baseline training parameters", self._reject_cache(missing_parameters=True))
+
+
+class NoProviderEnvTests(unittest.TestCase):
+    """A missing provider configuration must never cost the whole task."""
+
+    def test_baseline_publishes_without_any_openai_environment(self):
+        # Regression test for the Copilot-review finding: train.main used to
+        # raise before any training when OPENAI_* were unset. Baseline and the
+        # deterministic curriculum presets need no LLM, so the run must publish
+        # a submission and stop gracefully with llm_unavailable.
+        import numpy as np
+        import pandas as pd
+        from qwen_research.train import main as train_main
+        rng = np.random.default_rng(11)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = 90
+            cluster = np.arange(rows) % 3
+            train = pd.DataFrame({
+                "id": range(rows),
+                "value": rng.normal(size=rows),
+                "kind": np.asarray(["x", "y", "z"])[cluster],
+                "target": 5.0 * cluster + rng.normal(size=rows),
+            })
+            test_rows = 12
+            test = pd.DataFrame({"id": range(1000, 1000 + test_rows),
+                                 "value": rng.normal(size=test_rows),
+                                 "kind": np.asarray(["x", "y", "z"])[np.arange(test_rows) % 3]})
+            train.to_csv(root / "train.csv", index=False)
+            test.to_csv(root / "test.csv", index=False)
+            pd.DataFrame({"id": test["id"], "target": [0.0] * test_rows}).to_csv(
+                root / "sample_submission.csv", index=False)
+            cleaned = {name: value for name, value in os.environ.items()
+                       if not name.startswith("OPENAI_")}
+            with patch.dict(os.environ, cleaned, clear=True):
+                code = train_main(["--data", str(root), "--target", "target",
+                                   "--task-type", "regression", "--seconds", "900",
+                                   "--max-experiments", "6", "--threads", "8",
+                                   "--output", str(root / "runs"),
+                                   "--published-output", str(root / "submission.csv"),
+                                   "--skip-audit"])
+            self.assertEqual(code, 0)
+            submission = pd.read_csv(root / "submission.csv")
+            self.assertEqual(len(submission), test_rows)
+            result = json.loads(next(
+                (root / "runs").glob("*/result.json")).read_text(encoding="utf-8"))
+            self.assertEqual(result["research"]["reason"], "llm_unavailable")
+            self.assertIsNotNone(result["research"]["best_result"])
 
 
 if __name__ == "__main__":

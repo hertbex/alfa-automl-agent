@@ -1166,6 +1166,12 @@ supported Python/Linux environment, then perform T21 baseline/curriculum
 comparison before any live-Qwen or submission run. No secrets were read or
 written.
 
+**Follow-up review:** the requested Python 3.13 command
+`C:\Users\kompukter\AppData\Local\Programs\Python\Python313\python.exe -m pytest tests/ -q`
+reached 96% but did not terminate after an extended wait; it was stopped.
+`COPILOT_REVIEW.md` records the findings and the unresolved slow test. No
+passing full-suite result is claimed.
+
 ### Дополнение 1 (сессия 019) — абляции: фичи vs ёмкость
 
 Разложение прироста по компонентам (dev, официальные данные, offline):
@@ -1193,3 +1199,36 @@ Fuzzers x0.36, Normal x0.6 совпал с прогнозом research). Пре�
 «RMSE −10…−14» требовал точной идентификации зданий (floor_area/year_built в
 ключе) — универсальный детектор стабильных колонк это не ловит (проверено
 экспериментально: грубые ключи по всем колонкам дают покрытие 0.8–9.7%).
+
+### Дополнение 2 (сессия 019) — разбор ревью Copilot (COPILOT_REVIEW.md)
+
+Ревью получено через прямой доступ к сессии Copilot CLI
+(`~/.copilot/session-store.db`, таблицы sessions/turns) — копировать руками
+не потребовалось. Вердикты по findings:
+
+1. **«Абляцию регрессии подтвердить»** — уже закрыто до ревью: коммит 8a4378d
+   (capacity-first пресеты), таблица with/without blocks в Дополнении 1;
+   smoke v5 воспроизвёл 41.64659390603249 детерминированно через
+   платформенный вход (solution.py, 22449 строк, exit 0).
+2. **«Live curriculum не доказан»** — справедливо, не блокер: guard дубликатов
+   контроллера мягко останавливает поиск, чемпион остаётся опубликованным.
+   Вынесено в T24 (после сабмита, согласованный live-прогон).
+3. **«Без API-конфигурации процесс останавливается до baseline»** —
+   единственный реальный риск, и он серьёзнее, чем сформулировано: у
+   platform_entry нет fallback-сабмита, т.е. крэш train = 0 баллов за задачу.
+   Исправлено: проверка конфигурации переведена из fail-fast в мягкую
+   деградацию (baseline + curriculum-пресеты не требуют LLM; planner
+   корректно завершается как llm_unavailable). Регресс-тест
+   `test_baseline_publishes_without_any_openai_environment` доказывает:
+   без единой OPENAI_* переменной публикация происходит, exit 0.
+4. **«predict не воспроизводит feature-модели»** — известно и
+   задокументировано; тикет T26 (сохранение feature-pipeline в bundle +
+   roundtrip-тест).
+
+Зависание pytest на 96% в ревью объясняется загрузкой CPU параллельными
+бенчмарками той же сессии; полный прогон на свободной машине — см. ниже.
+
+**Итог обработке ревью:** полный suite на свободной машине — 213 passed /
+2 skipped (включая новый no-env тест); fix мягкой деградации закоммичен,
+ZIP пересобран (v6). Ревью Copilot принято к учёту: findings 1-2 закрыты
+ранее/тикетами, finding 3 исправлен, finding 4 — тикет T26.

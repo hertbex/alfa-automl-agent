@@ -5,13 +5,14 @@ import argparse
 import json
 import math
 import os
+import sys
 import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
 
 from .client import QwenConfig
-from .contracts import ExperimentResult, ExperimentSpec, Hypothesis, ResearchLimits, TaskSpec
+from .contracts import ContractError, ExperimentResult, ExperimentSpec, Hypothesis, ResearchLimits, TaskSpec
 from .controller import ResearchController
 from .journal import atomic_json
 from .metrics import (MetricError, compute_metric, fill_submission_columns, metric_direction,
@@ -69,8 +70,14 @@ def main(argv=None):
     if metric_task_type(metric) != args.task_type:
         parser.error(f"Metric {metric} does not belong to task type {args.task_type}")
     direction = metric_direction(metric)
-    # Missing provider configuration fails explicitly before any model research.
-    QwenConfig.from_env()
+    # Baseline and curriculum presets never call the LLM, so missing provider
+    # configuration degrades to an LLM-less run (deterministic experiments,
+    # then graceful llm_unavailable) instead of producing no submission.
+    try:
+        QwenConfig.from_env()
+    except ContractError as exc:
+        print(f"Provider configuration missing ({exc}); continuing without LLM research",
+              file=sys.stderr, flush=True)
     # Multiclass audit fitting is substantially slower than numeric regression.
     if args.skip_audit:
         reserve = platform_reserve(args.seconds)

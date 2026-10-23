@@ -31,7 +31,17 @@
   (research обещает +3-6 п.п. классификация).
 - [ ] **T24 · Вайбкодер № 2 · Curriculum за флагом для живого Qwen.** Живой
   прогон: убедиться, что после пресетов LLM-гипотезы используют
-  feature_blocks/веса в схеме и не дублируют пресеты.
+  feature_blocks/веса в схеме и не дублируют пресеты (finding 2 ревью
+  Copilot).
+- [ ] **T26 · ИИ № 2 · Predict для feature-моделей.** Сохранять feature
+  pipeline в model bundle и покрыть roundtrip-тестом (finding 4 ревью
+  Copilot). До закрытия predict.py честно отказывает — использовать
+  опубликованный submission.csv.
+- [x] **T25 · Мягкая деградация без API-конфигурации.** Проверка
+  OPENAI_*-переменных переведена из fail-fast в предупреждение: baseline и
+  curriculum-пресеты работают без LLM, planner завершается как
+  llm_unavailable, публикация происходит (finding 3 ревью Copilot; тест
+  `test_baseline_publishes_without_any_openai_environment`).
 - [ ] **T15 · Вайбкодер № 1 · Linux/Python 3.12 контейнер** (перенесено с
   прошлой сессии).
 
