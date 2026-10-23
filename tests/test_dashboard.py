@@ -177,7 +177,7 @@ class DashboardTests(unittest.TestCase):
         with patch("qwen_research.dashboard.os.replace", side_effect=OSError("disk error")):
             with self.assertRaises(OSError):
                 export_dashboard(self.journal.directory, output)
-        self.assertEqual(output.read_text(), "previous dashboard")
+        self.assertEqual(output.read_text(encoding="utf-8"), "previous dashboard")
         self.assertEqual((self.journal.directory / "events.jsonl").read_bytes(), journal_before)
         self.assertEqual(list(self.root.glob(".dashboard-*")), [])
 

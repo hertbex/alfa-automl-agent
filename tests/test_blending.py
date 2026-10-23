@@ -85,7 +85,7 @@ class RegressionBlendTests(BlendFixture):
         blend = blend_published_experiments(self.task, publisher, self.publications(), y=self.y)
         self.assertEqual(blend["status"], "ensemble_published", blend)
         self.assertLess(blend["ensemble_oof_score"], blend["single_oof_score"])
-        rows = self.output.read_text().strip().splitlines()
+        rows = self.output.read_text(encoding="utf-8").strip().splitlines()
         self.assertEqual(rows[0], "id,target")
         values = np.asarray([float(row.split(",")[1]) for row in rows[1:]])
         self.assertTrue(np.allclose(values, self.y.to_numpy(), atol=1e-6))
@@ -146,7 +146,7 @@ class ClassificationBlendTests(BlendFixture):
         blend = blend_published_experiments(self.task, publisher, [one, two], y=self.truth)
         self.assertEqual(blend["status"], "ensemble_published", blend)
         self.assertGreater(blend["ensemble_oof_score"], blend["single_oof_score"])
-        values = [row.split(",")[1] for row in self.output.read_text().strip().splitlines()[1:]]
+        values = [row.split(",")[1] for row in self.output.read_text(encoding="utf-8").strip().splitlines()[1:]]
         self.assertEqual(values, ["a", "b", "a", "b"])
 
     def test_disagreeing_class_orders_are_rejected(self):
@@ -197,7 +197,7 @@ class FallbackSubmissionTests(BlendFixture):
             outcome = _publish_fallback_submission(task, config, schema, publisher, root,
                                                    y, metric, ())
             self.assertEqual(outcome["status"], "published", outcome)
-            published = output.read_text().strip().splitlines()
+            published = output.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(published[0], "row_id,target")
             self.assertEqual(len(published) - 1, 9)
             constants = {row.split(",")[-1] for row in published[1:]}

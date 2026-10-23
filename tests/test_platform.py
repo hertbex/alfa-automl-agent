@@ -9,9 +9,12 @@ from qwen_research.tabular import DataError
 from build_solution import build
 
 class PlatformContractTests(unittest.TestCase):
-    def fixture(self, root, metric='RMSE', extra=''):
+    def fixture(self, root, metric='RMSE', extra='', train_rows=None):
         data=root/'supplied'/'participants';data.mkdir(parents=True)
-        (data/'train.csv').write_text('sample_id,feature,unusual_target\n')
+        train = 'sample_id,feature,unusual_target\n'
+        if train_rows is not None:
+            train += train_rows
+        (data/'train.csv').write_text(train)
         (data/'test.csv').write_text('sample_id,feature\n')
         (data/'sample_submission.csv').write_text('sample_id,unusual_target\n')
         task=root/'task.md'
@@ -27,7 +30,8 @@ class PlatformContractTests(unittest.TestCase):
 
     def test_macro_is_primary_despite_supplementary_accuracy(self):
         with tempfile.TemporaryDirectory() as d:
-            task=self.fixture(Path(d),'Macro F1; supplementary Accuracy and Weighted F1')
+            task=self.fixture(Path(d),'Macro F1; supplementary Accuracy and Weighted F1',
+                              train_rows='0,1.0,0\n1,2.0,1\n')
             self.assertEqual(discover_task(task)['metric'],'Macro F1')
 
     def test_every_registered_metric_is_detected_with_task_type(self):
@@ -38,11 +42,48 @@ class PlatformContractTests(unittest.TestCase):
                              ('ROC AUC','classification'),('ROC-AUC','classification'),
                              ('log loss','classification'),('cross-entropy','classification')):
             with tempfile.TemporaryDirectory() as d:
-                spec=discover_task(self.fixture(Path(d),metric))
+                # Probability metrics need real classes to bind the template.
+                rows = '0,1.0,0\n1,2.0,1\n' if kind == 'classification' else None
+                spec=discover_task(self.fixture(Path(d),metric,train_rows=rows))
                 self.assertEqual(spec['metric'],({'R-squared':'R2','mean absolute error':'MAE',
                     'root mean squared error':'RMSE','ROC AUC':'ROC-AUC','log loss':'LogLoss',
                     'cross-entropy':'LogLoss'}.get(metric,metric)),metric)
                 self.assertEqual(spec['task_type'],kind,metric)
+
+    def test_wide_probability_template_is_discovered(self):
+        # REVIEW P1 regression guard: multiclass probability templates with one
+        # column per class must be accepted and bound to their classes.
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); task=self.fixture(root,'LogLoss',
+                train_rows='0,1.0,a\n1,2.0,b\n2,3.0,c\n')
+            data=root/'supplied/participants'
+            (data/'sample_submission.csv').write_text('sample_id,prob_a,prob_b,prob_c\n')
+            spec=discover_task(task)
+            self.assertEqual(spec['prediction_kind'],'probability')
+            self.assertEqual(spec['output_columns'],['prob_a','prob_b','prob_c'])
+            self.assertEqual(spec['probability_columns'],
+                             {'prob_a':'a','prob_b':'b','prob_c':'c'})
+            self.assertEqual(spec['output_contract']['probability_columns']['prob_b'],'b')
+
+    def test_binary_probability_single_column_needs_positive_class(self):
+        # Non-0/1 binary labels without a declared positive class are ambiguous.
+        with tempfile.TemporaryDirectory() as d:
+            task=self.fixture(Path(d),'ROC AUC',train_rows='0,1.0,a\n1,2.0,b\n')
+            with self.assertRaises(DataError):
+                discover_task(task)
+        # 0/1 labels bind the positive class implicitly.
+        with tempfile.TemporaryDirectory() as d:
+            task=self.fixture(Path(d),'ROC AUC',train_rows='0,1.0,0\n1,2.0,1\n')
+            spec=discover_task(task)
+            self.assertEqual(spec['probability_columns'],{'unusual_target':'1'})
+
+    def test_binary_probability_with_declared_positive_class(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            task=self.fixture(root,'ROC AUC',
+                extra='positive_class: yes\n', train_rows='0,1.0,no\n1,2.0,yes\n')
+            spec=discover_task(task)
+            self.assertEqual(spec['probability_columns'],{'unusual_target':'yes'})
 
     def test_unknown_metric_still_fails_loudly(self):
         with tempfile.TemporaryDirectory() as d:

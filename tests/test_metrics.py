@@ -5,8 +5,8 @@ import unittest
 import numpy as np
 
 from qwen_research.metrics import (MetricError, METRICS, align_probability_matrix, compute_metric,
-    final_prediction_values, improved, output_format, per_class_f1, register_metric,
-    resolve_metric_from_text)
+    fill_submission_columns, final_prediction_values, improved, output_contract,
+    output_format, per_class_f1, register_metric, resolve_metric_from_text)
 
 BINARY_PROBS = [[0.9, 0.1], [0.2, 0.8], [0.8, 0.2], [0.3, 0.7]]
 BINARY_LABELS = ["a", "b", "a", "b"]
@@ -123,8 +123,10 @@ class SubmissionFormatTests(unittest.TestCase):
         self.assertEqual(output_format("Weighted F1", 2)["kind"], "label")
         self.assertEqual(output_format("ROC-AUC", 2)["kind"], "probability")
         self.assertEqual(output_format("LogLoss", 2)["kind"], "probability")
-        self.assertEqual(output_format("ROC-AUC", 3)["kind"], "label")
-        self.assertEqual(output_format("LogLoss", 3)["kind"], "label")
+        # Multiclass probability metrics still require probabilities: the
+        # template must carry one probability column per class.
+        self.assertEqual(output_format("ROC-AUC", 3)["kind"], "probability")
+        self.assertEqual(output_format("LogLoss", 3)["kind"], "probability")
 
     def test_final_prediction_values_converts_each_format(self):
         values = final_prediction_values("RMSE", (), regression_values=[1, 2])
@@ -135,13 +137,68 @@ class SubmissionFormatTests(unittest.TestCase):
         positive = final_prediction_values("ROC-AUC", ["a", "b"],
                                            probabilities=[[.4, .6], [.9, .1]])
         self.assertEqual(positive.tolist(), [.6, .1])
-        multiclass = final_prediction_values("LogLoss", ["a", "b", "c"],
-                                             probabilities=[[.5, .3, .2]])
-        self.assertEqual(multiclass.tolist(), ["a"])
+        # A single column cannot express a multiclass probability matrix; the
+        # mismatch is an explicit error, never a silent fallback to argmax labels.
+        with self.assertRaises(MetricError):
+            final_prediction_values("LogLoss", ["a", "b", "c"],
+                                    probabilities=[[.5, .3, .2]])
         with self.assertRaises(MetricError):
             final_prediction_values("ROC-AUC", ["a"], probabilities=[[1.0]])
         with self.assertRaises(MetricError):
             final_prediction_values("RMSE", (), regression_values=[float("nan")])
+
+    def test_output_contract_binds_template_columns_to_classes(self):
+        contract = output_contract(["id", "prob_b", "prob_a"], ["id", "x"], "target",
+                                   "classification", "LogLoss", ["a", "b"])
+        self.assertEqual(contract["probability_columns"], {"prob_b": "b", "prob_a": "a"})
+        self.assertEqual(contract["prediction_kind"], "probability")
+        # Single binary column without a declared positive class is ambiguous.
+        with self.assertRaises(MetricError):
+            output_contract(["id", "target"], ["id", "x"], "target",
+                            "classification", "ROC-AUC", ["yes", "no"])
+        contract = output_contract(["id", "target"], ["id", "x"], "target",
+                                   "classification", "ROC-AUC", ["yes", "no"],
+                                   positive_class="yes")
+        self.assertEqual(contract["probability_columns"], {"target": "yes"})
+        # Ambiguous p0/p1 naming is rejected, not guessed.
+        with self.assertRaises(MetricError):
+            output_contract(["id", "p0", "p1"], ["id"], "target",
+                            "classification", "LogLoss", ["a", "b"])
+        # A single column cannot hold a multiclass probability matrix.
+        with self.assertRaises(MetricError):
+            output_contract(["id", "target"], ["id", "x"], "target",
+                            "classification", "LogLoss", ["a", "b", "c"])
+        # Missing class columns are rejected.
+        with self.assertRaises(MetricError):
+            output_contract(["id", "prob_a"], ["id", "x"], "target",
+                            "classification", "LogLoss", ["a", "b", "c"])
+        # Label and numeric templates stay single-column.
+        contract = output_contract(["id", "target"], ["id", "x"], "target",
+                                   "classification", "Macro F1", ["a", "b"])
+        self.assertEqual(contract["prediction_kind"], "label")
+
+    def test_fill_submission_columns_covers_every_contract_kind(self):
+        import pandas as pd
+        sample = pd.DataFrame({"id": ["1", "2"], "target": ["", ""],
+                               "prob_a": ["", ""], "prob_b": ["", ""]})
+        contract = output_contract(["id", "target"], ["id"], "target",
+                                   "classification", "Macro F1", ["a", "b"])
+        fill_submission_columns(sample, contract,
+                                probabilities=[[.9, .1], [.2, .8]], classes=["a", "b"])
+        self.assertEqual(sample["target"].tolist(), ["a", "b"])
+        contract = output_contract(["id", "prob_a", "prob_b"], ["id"], "target",
+                                   "classification", "LogLoss", ["a", "b"])
+        fill_submission_columns(sample, contract,
+                                probabilities=[[.9, .1], [.2, .8]], classes=["a", "b"])
+        self.assertEqual(sample["prob_a"].tolist(), [.9, .2])
+        self.assertEqual(sample["prob_b"].tolist(), [.1, .8])
+        contract = output_contract(["id", "target"], ["id"], "target",
+                                   "regression", "RMSE")
+        fill_submission_columns(sample, contract, regression_values=[1.5, 2.5])
+        self.assertEqual(sample["target"].tolist(), [1.5, 2.5])
+        # Row counts must match; malformed matrices fail loudly.
+        with self.assertRaises(MetricError):
+            fill_submission_columns(sample, contract, regression_values=[1.0])
 
     def test_align_probability_matrix_reorders_columns(self):
         matrix = np.asarray([[.1, .8, .1], [.3, .3, .4]])

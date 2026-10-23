@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from .contracts import ExperimentResult, ExperimentSpec, Hypothesis, TaskSpec
-from .metrics import (MetricError, compute_metric, final_prediction_values,
+from .metrics import (MetricError, compute_metric, fill_submission_columns,
                       improved as metric_improved, metric_requires_probabilities, metric_spec)
 from .submission import SubmissionPublisher
 
@@ -119,8 +119,43 @@ def _diverse_order(candidates: List[_Candidate]) -> List[_Candidate]:
     return chosen
 
 
+def _contract_for_publication(publisher: SubmissionPublisher, task: TaskSpec,
+                              contract: Optional[Dict], classes: List[str]) -> Dict:
+    """Use the validated contract or rebuild an equivalent one from the schema.
+
+    The schema already froze the template columns and their rules; the rebuild
+    only reattaches class labels to probability columns so the blended matrix
+    lands in the right columns for multiclass probability templates.
+    """
+    if contract is not None:
+        return contract
+    schema = publisher.schema
+    outputs = [column for column, _ in schema.rules]
+    kinds = {rule.kind for _, rule in schema.rules}
+    if len(kinds) != 1:
+        raise BlendError("Submission schema mixes prediction kinds")
+    kind = kinds.pop()
+    mapping: Dict[str, str] = {}
+    if kind == "probability":
+        labels = sorted(str(value) for value in classes)
+        if len(outputs) == 1 and len(labels) == 2:
+            mapping[outputs[0]] = labels[1]
+        else:
+            for column in outputs:
+                label = column if column in labels else column.removeprefix("prob_")
+                if label not in labels or label in mapping.values():
+                    raise BlendError("Probability columns must identify classes unambiguously")
+                mapping[column] = label
+            if set(mapping.values()) != set(labels):
+                raise BlendError("Probability template must contain every class")
+    return {"target": task.target, "id_columns": list(schema.id_columns),
+            "output_columns": outputs, "prediction_kind": kind,
+            "probability_columns": mapping}
+
+
 def blend_published_experiments(task: TaskSpec, publisher: SubmissionPublisher,
-                                publications: List[Dict], *, y) -> Optional[Dict]:
+                                publications: List[Dict], *, y,
+                                contract: Optional[Dict] = None) -> Optional[Dict]:
     """Evaluate bounded ensembles on the fixed OOF rows; republish only on real gains.
 
     `y` is the full training target series indexed by absolute row number. The
@@ -207,13 +242,14 @@ def blend_published_experiments(task: TaskSpec, publisher: SubmissionPublisher,
                 "ensemble_oof_score": current_score, "single_oof_score": best_single_score,
                 "skipped": skipped}
     combined_test = _combine(members, weights, "test")
-    values = final_prediction_values(
-        task.metric, classes,
-        regression_values=combined_test if task.task_type == "regression" else None,
-        probabilities=combined_test if task.task_type == "classification" else None)
     import pandas as pd
     sample = pd.read_csv(publisher.schema.sample_path, dtype=str, keep_default_na=False)
-    sample[task.target] = values
+    fill_contract = _contract_for_publication(publisher, task, contract, classes)
+    if task.task_type == "regression":
+        fill_submission_columns(sample, fill_contract, regression_values=combined_test)
+    else:
+        fill_submission_columns(sample, fill_contract, probabilities=combined_test,
+                                classes=classes)
     blend_directory = publisher.artifacts_root / "blend"
     blend_directory.mkdir(parents=True, exist_ok=True)
     candidate_csv = blend_directory / "candidate.csv"

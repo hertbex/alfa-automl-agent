@@ -10,8 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from qwen_research.contracts import (Decision, ExperimentResult, Hypothesis,
-                                     ResearchLimits, TaskSpec)
+from qwen_research.client import APIError, LLMBudgetExceeded
+from qwen_research.contracts import (ContractError, Decision, ExperimentResult,
+                                     Hypothesis, ResearchLimits, TaskSpec)
 from qwen_research.journal import Journal, Redactor
 from qwen_research.mas_graph import LANGGRAPH_AVAILABLE, build_research_graph, run_research
 
@@ -30,16 +31,20 @@ BAD_HYPOTHESIS = Hypothesis("Deeper trees", "More depth", "May overfit",
 class StubPlanner:
     """Deterministic Agent 3 stub: no LLM, scripted decisions."""
 
-    def __init__(self, decisions, fail_first_propose=False):
+    def __init__(self, decisions, fail_first_propose=False, error=None):
         self.decisions = list(decisions)
         self.calls = 0
         self.fail_first_propose = fail_first_propose
+        self.error = error
         self.redactor = Redactor()
 
     def propose(self, task, history, best, *, deadline, remaining_s, feedback=None):
         self.calls += 1
+        if self.error is not None:
+            raise self.error
         if self.fail_first_propose and self.calls == 1:
-            raise ValueError("simulated invalid JSON")
+            # planner.propose surfaces decision-contract violations as ContractError
+            raise ContractError("simulated invalid JSON")
         if not self.decisions:
             return Decision("stop", reason="no more ideas")
         return self.decisions.pop(0)
@@ -243,3 +248,78 @@ def test_langgraph_engine_if_available(tmp_path):
                            task=TASK, limits=limits(), engine="langgraph")
     assert summary["reason"] == "planner_stop"
     assert summary["champion_score"] == pytest.approx(0.4)
+
+
+def test_single_experiment_budget_never_calls_the_llm(tmp_path):
+    # REVIEW P1: with max_experiments=1 the baseline spends the whole budget,
+    # so the critic (an LLM call) must never run.
+    planner = StubPlanner([experiment_decision(GOOD_HYPOTHESIS)] * 5)
+    runner = StubRunner([0.5])
+    publisher = StubPublisher()
+    summary = run_research(planner, runner, publisher, make_task_env(tmp_path),
+                           task=TASK, limits=limits(max_experiments=1),
+                           engine="fallback")
+    assert summary["experiments"] == 1
+    assert planner.calls == 0
+    assert summary["reason"] == "experiment_limit"
+    assert summary["champion_score"] == pytest.approx(0.5)
+
+
+def test_api_error_stops_with_real_cause_instead_of_json_repair(tmp_path):
+    # REVIEW P1: a 401 from the proxy is an access problem, not malformed JSON;
+    # it must stop the loop as llm_unavailable without repair retries.
+    planner = StubPlanner([], error=APIError(401))
+    runner = StubRunner([0.5])
+    publisher = StubPublisher()
+    summary = run_research(planner, runner, publisher, make_task_env(tmp_path),
+                           task=TASK, limits=limits(max_format_repairs=3),
+                           engine="fallback")
+    assert planner.calls == 1
+    assert summary["reason"] == "llm_unavailable"
+    events = (make_event_list(tmp_path))
+    assert any(record["event"] == "llm_error" for record in events)
+
+
+def test_budget_exceeded_stops_with_real_cause(tmp_path):
+    planner = StubPlanner([], error=LLMBudgetExceeded("daily budget exhausted"))
+    runner = StubRunner([0.5])
+    publisher = StubPublisher()
+    summary = run_research(planner, runner, publisher, make_task_env(tmp_path),
+                           task=TASK, limits=limits(max_format_repairs=3),
+                           engine="fallback")
+    assert planner.calls == 1
+    assert summary["reason"] == "llm_or_time_budget"
+
+
+def make_event_list(tmp_path: Path):
+    import json
+    run_dirs = list((tmp_path / "run").iterdir())
+    assert len(run_dirs) == 1
+    lines = (run_dirs[0] / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def test_journal_keeps_controller_event_contract(tmp_path):
+    # REVIEW P2: dashboards and run summaries read the controller's journal
+    # contract; the graph must emit the same lifecycle events and summary.
+    planner = StubPlanner([experiment_decision(GOOD_HYPOTHESIS), stop_decision()])
+    runner = StubRunner([0.5, 0.4])
+    publisher = StubPublisher()
+    summary = run_research(planner, runner, publisher, make_task_env(tmp_path),
+                           task=TASK, limits=limits(), engine="fallback")
+    events = make_event_list(tmp_path)
+    kinds = [record["event"] for record in events]
+    for required in ("started", "experiment_started", "experiment_result",
+                     "accepted", "stopped"):
+        assert required in kinds, kinds
+    started = next(record for record in events if record["event"] == "started")
+    assert started["data"]["task"]["metric"] == "RMSE"
+    assert "limits" in started["data"]
+    result = next(record for record in events if record["event"] == "experiment_result")
+    assert result["data"]["result"]["experiment_id"] == "e000"
+    stopped = next(record for record in events if record["event"] == "stopped")
+    assert stopped["data"]["reason"] == summary["reason"]
+    run_dirs = list((tmp_path / "run").iterdir())
+    assert (run_dirs[0] / "summary.json").is_file()
+    report = (run_dirs[0] / "report.md").read_text(encoding="utf-8")
+    assert "e000" in report and "Причина завершения" in report

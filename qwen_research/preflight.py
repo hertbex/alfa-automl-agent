@@ -9,6 +9,7 @@ import argparse
 import html
 import json
 import re
+import sys
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -172,6 +173,14 @@ def export_report(report: dict, output_directory: Path, *, protected_paths=()):
 
 
 def main():
+    # Local Windows consoles often default to a legacy code page that cannot
+    # encode the report lines; degrade gracefully instead of crashing after a
+    # successful check. The platform itself runs under UTF-8.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, OSError):  # pragma: no cover - exotic streams
+            pass
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--submission", type=Path, required=True)

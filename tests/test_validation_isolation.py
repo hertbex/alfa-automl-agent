@@ -200,7 +200,7 @@ class LeakageTests(unittest.TestCase):
                 self.assertTrue(np.allclose(data["prediction"].sum(axis=1), 1.0, atol=1e-6))
             with np.load(result.artifacts["oof_test"], allow_pickle=False) as data:
                 test_rows = data["prediction"].shape[0]
-            sample_rows = len(root.joinpath("sample_submission.csv").read_text().strip().splitlines()) - 1
+            sample_rows = len(root.joinpath("sample_submission.csv").read_text(encoding="utf-8").strip().splitlines()) - 1
             self.assertEqual(test_rows, sample_rows)
 
 

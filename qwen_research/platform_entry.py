@@ -50,15 +50,18 @@ def discover_task(task_path):
         raise DataError('Need exactly one target column present only in train')
     target = targets[0]
     sample_columns = pd.read_csv(selected['sample_submission.csv'], nrows=0).columns.tolist()
-    if target not in sample_columns or len(sample_columns) != 2:
-        raise DataError('Currently supported: one ID and one target output column')
     # Read the metric section, not incidental mentions of supplementary metrics.
-    from .metrics import MetricError, resolve_metric_from_text
+    from .metrics import (MetricError, metric_requires_probabilities, output_contract,
+                          positive_class_from_text, resolve_metric_from_text)
     try:
         detected = resolve_metric_from_text(text)
+        metric, kind = detected['metric'], detected['task_type']
+        classes = (pd.read_csv(selected['train.csv'], usecols=[target], dtype=str)[target]
+                   .dropna().unique() if metric_requires_probabilities(metric) else ())
+        contract = output_contract(sample_columns, test_columns, target, kind, metric,
+                                   classes, positive_class_from_text(text))
     except MetricError as exc:
         raise DataError(str(exc)) from None
-    kind, metric = detected['task_type'], detected['metric']
     # Optional supplied data dictionary: bounded, redacted planner context.
     dictionary_summary = None
     dictionary = []
@@ -84,7 +87,11 @@ def discover_task(task_path):
     # No target names, dataset identities or learned parameters are hardcoded.
     spec = {'task_file': str(path), 'task_type': kind, 'metric': metric,
             'target': target, 'files': {k:str(v) for k,v in selected.items()},
-            'id_columns':[c for c in sample_columns if c != target]}
+            'id_columns': contract['id_columns'],
+            'output_columns': contract['output_columns'],
+            'prediction_kind': contract['prediction_kind'],
+            'probability_columns': contract['probability_columns'],
+            'output_contract': contract}
     if dictionary_summary is not None:
         spec['dictionary_summary'] = dictionary_summary
     return spec

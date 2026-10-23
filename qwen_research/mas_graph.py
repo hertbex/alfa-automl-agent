@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import (Annotated, Any, Callable, Dict, List, Literal, Mapping,
                     Optional, TypedDict)
 
+from .client import LLMError, LLMBudgetExceeded
+from .contracts import ContractError
+
 try:  # pragma: no cover - depends on the runtime environment
     from langgraph.graph import END, START, StateGraph
 
@@ -169,6 +172,8 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
             state["history"].append(record)
             state["_new_records"].append(record)
             return None
+        result_data = asdict(result)
+        journal.event("experiment_result", result=result_data)
         for record in (_record(spec, result.status, result.score, result.duration_s,
                                error=result.error[:1500]),):
             state["history"].append(record)
@@ -204,6 +209,14 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
         if (result is None or getattr(result, "status", None) != "succeeded") \
                 and limits.max_repairs_per_experiment:
             state["pending_repair"] = spec
+        # A single allowed experiment is already spent on the baseline: stop
+        # before the critic so no LLM call happens past the experiment limit
+        # (parity with the controller's `while attempts < max_experiments`).
+        if not state.get("finish_reason"):
+            if state["attempts"] >= limits.max_experiments:
+                state["finish_reason"] = "experiment_limit"
+            elif clock() >= deadline:
+                state["finish_reason"] = "research_deadline"
         return {**_scalar_updates(state),
                 "experiment_journal": list(state.pop("_new_records", []))}
 
@@ -228,12 +241,23 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
                                            feedback=feedback)
                 journal.event("llm_usage", usage=planner.usage())
                 break
-            except Exception as exc:  # contract/parsing errors only
+            except ContractError as exc:
+                # Only contract/parsing failures are repairable JSON retries.
                 journal.event("invalid_proposal", error=str(exc), usage=planner.usage())
                 if attempt >= limits.max_format_repairs:
                     state["finish_reason"] = "planner_contract_error"
                     return {**_scalar_updates(state)}
                 feedback = dict(feedback or {}, format_error=str(exc))
+            except LLMBudgetExceeded as exc:
+                # Access/budget problems must stop the loop with the real cause,
+                # never be retried as if the JSON was malformed.
+                state["finish_reason"] = "llm_or_time_budget"
+                journal.event("llm_error", error=str(exc), usage=planner.usage())
+                return {**_scalar_updates(state)}
+            except LLMError as exc:
+                state["finish_reason"] = "llm_unavailable"
+                journal.event("llm_error", error=str(exc), usage=planner.usage())
+                return {**_scalar_updates(state)}
         else:  # pragma: no cover - loop always breaks or returns
             return {}
         proposal = getattr(decision, "proposal", None)
@@ -269,6 +293,7 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
             state["finish_reason"] = "internal_error"
             return _scalar_updates(state)
         spec = _spec(f"e{state['attempts']:03d}", proposal)
+        journal.event("hypothesis", spec=asdict(spec))
         result = execute_spec(state, spec)
         if (result is None or getattr(result, "status", None) != "succeeded") \
                 and state["repairs_used"] < limits.max_repairs_per_experiment:
@@ -289,6 +314,11 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
             return "execute"
         return "reask"
 
+    def route_after_baseline(state: Dict[str, Any]) -> Literal["critic", "finish"]:
+        # Never enter the critic (an LLM call) once the experiment budget or
+        # deadline is already exhausted by the baseline itself.
+        return "finish" if state.get("finish_reason") else "critic"
+
     def route_after_trainer(state: Dict[str, Any]) -> Literal["critic", "finish"]:
         return "finish" if state.get("finish_reason") else "critic"
 
@@ -300,7 +330,8 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
     workflow.add_node("critic", critic_node)
     workflow.add_node("trainer", trainer_node)
     workflow.add_edge(START, "baseline")
-    workflow.add_edge("baseline", "critic")
+    workflow.add_conditional_edges("baseline", route_after_baseline,
+                                   {"critic": "critic", "finish": END})
     workflow.add_conditional_edges("critic", route_after_critic,
                                    {"execute": "trainer", "reask": "critic",
                                     "finish": END})
@@ -312,7 +343,15 @@ def build_research_graph(planner, runner, publisher, journal, *, task,
 def run_research(planner, runner, publisher, journal, *, task, limits,
                  clock: Callable[[], float] = time.monotonic,
                  engine: Literal["auto", "langgraph", "fallback"] = "auto") -> Dict[str, Any]:
-    """Build the graph and run one full AutoResearch cycle; returns a summary."""
+    """Build the graph and run one full AutoResearch cycle; returns a summary.
+
+    The journal keeps the same event contract as ResearchController: started
+    (task and limits), hypothesis, experiment_started, experiment_result,
+    accepted/rejected, llm_usage/llm_error, stopped and the final summary
+    written via journal.finish/report, so dashboards and run summaries work
+    unchanged whichever orchestrator is active.
+    """
+    started = clock()
     graph = build_research_graph(planner, runner, publisher, journal, task=task,
                                  limits=limits, clock=clock, engine=engine)
     initial = {
@@ -324,16 +363,23 @@ def run_research(planner, runner, publisher, journal, *, task, limits,
         "champion": None, "champion_score": None, "pending_repair": None,
         "decision": None, "finish_reason": None,
     }
+    journal.event("started", task=asdict(task), limits=asdict(limits))
     final = graph.invoke(initial, config={"recursion_limit": 4 * limits.max_experiments + 10})
     best = next((r for r in reversed(final["history"])
                  if r["status"] == "succeeded" and r["experiment_id"] == final["champion"]), None)
-    return {"run_directory": str(journal.report().parent),
-            "reason": final.get("finish_reason") or "experiment_limit",
-            "experiments": final["attempts"],
-            "champion_experiment_id": final["champion"],
-            "champion_score": final["champion_score"],
-            "best": best,
-            "journal_records": len(final["experiment_journal"])}
+    summary = {"run_directory": str(journal.directory),
+               "reason": final.get("finish_reason") or "experiment_limit",
+               "experiments": final["attempts"],
+               "champion_experiment_id": final["champion"],
+               "champion_score": final["champion_score"],
+               "best": best,
+               "llm_usage": planner.usage(),
+               "elapsed_s": max(0, clock() - started),
+               "journal_records": len(final["experiment_journal"])}
+    journal.event("stopped", reason=summary["reason"])
+    journal.finish(summary)
+    journal.report()
+    return summary
 
 
 # --- internal helpers -------------------------------------------------------

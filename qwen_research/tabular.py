@@ -11,7 +11,8 @@ from pathlib import Path
 
 from .contracts import ExperimentResult
 from .journal import Redactor, atomic_json
-from .metrics import (MetricError, align_probability_matrix, compute_metric, final_prediction_values,
+from .metrics import (MetricError, align_probability_matrix, compute_metric,
+                      fill_submission_columns,
                       improved as metric_improved, metric_requires_probabilities, metric_spec,
                       output_format, per_class_f1)
 from .dictionary import read_dictionary
@@ -77,7 +78,19 @@ def load_frames(config):
     root = Path(config["data_directory"])
     sample = pd.read_csv(root / "sample_submission.csv", dtype=str, keep_default_na=False)
     target = config["target"]
-    ids = config.get('id_columns', [c for c in sample.columns if c != target])
+    ids = config.get('id_columns')
+    if ids is None:
+        contract = config.get('output_contract')
+        if contract:
+            ids = list(contract['id_columns'])
+        else:
+            # ID columns are template columns that also exist in test.csv; the
+            # rest are output columns (one target column or per-class
+            # probabilities for multiclass probability metrics).
+            test_header = pd.read_csv(root / "test.csv", nrows=0).columns.tolist()
+            ids = [c for c in sample.columns if c != target and c in test_header]
+            if not ids:
+                ids = [c for c in sample.columns if c != target]
     if not ids or len(sample.columns) < 2 or any(c not in sample for c in ids):
         raise DataError("Template must contain ID and prediction columns")
     dtypes = {c: str for c in ids}
@@ -422,9 +435,28 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                     test_prediction = predict_family(algorithm, kind, final_model, full_matrix).reshape(-1)
             if kind == "regression" and log_target:
                 test_prediction = np.expm1(test_prediction)
-            sample[config["target"]] = final_prediction_values(
-                metric_name, classes,
-                regression_values=test_prediction, probabilities=test_probabilities)
+            # The output contract (train.py stores it in data-config.json) decides
+            # which template columns are filled; multiclass probability templates
+            # get one column per class instead of argmax labels.
+            contract = config.get("output_contract")
+            if contract is None:
+                if kind == "regression":
+                    contract = {"target": config["target"], "prediction_kind": "number",
+                                "output_columns": [config["target"]], "probability_columns": {}}
+                elif needs_probabilities and len(classes) > 2:
+                    raise MetricError(
+                        f"Metric {metric_name} needs a probability template with one "
+                        "column per class; a single target column cannot hold it")
+                elif needs_probabilities:
+                    contract = {"target": config["target"], "prediction_kind": "probability",
+                                "output_columns": [config["target"]],
+                                "probability_columns": {config["target"]: classes[1]}}
+                else:
+                    contract = {"target": config["target"], "prediction_kind": "label",
+                                "output_columns": [config["target"]], "probability_columns": {}}
+            fill_submission_columns(sample, contract,
+                regression_values=test_prediction, probabilities=test_probabilities,
+                classes=classes if kind == "classification" else None)
             csv_path = directory / "candidate.csv"
             sample.to_csv(csv_path, index=False)
             if algorithm == CATBOOST_ALGORITHM:
@@ -439,6 +471,10 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                     log_target=log_target, add_missing_count=add_missing)
             submission_format = (output_format(metric_name, len(classes))
                                  if kind == "classification" else {"kind": "number"})
+            probability_columns = (contract.get("probability_columns") or {}
+                                   if contract.get("prediction_kind") == "probability" else {})
+            positive = next(iter(probability_columns.values()), None) \
+                if len(probability_columns) == 1 else None
             metadata = directory / "model-metadata.json"
             atomic_json(metadata, {"algorithm": algorithm, "parameters": dict(refit_parameters),
                 "audit_parameters": dict(refit_parameters),
@@ -447,7 +483,9 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 "categorical_columns": cat, "validation_id": config["validation_id"],
                 "best_iterations": best_iterations, "target": config["target"], "task_type": kind,
                 "metric": metric_name, "output_format": submission_format["kind"],
-                "probability_class": classes[1] if submission_format["kind"] == "probability" else None,
+                "probability_class": str(positive) if positive is not None else None,
+                "output_columns": list(contract["output_columns"]),
+                "probability_columns": {str(k): str(v) for k, v in probability_columns.items()},
                 "classes": classes if kind == "classification" else None,
                 "data_fingerprint": config.get("data_fingerprint") or data_fingerprint(config["data_directory"])})
             artifacts = {"submission": str(csv_path.resolve()), "model": str(model_path.resolve()),

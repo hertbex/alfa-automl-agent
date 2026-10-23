@@ -14,8 +14,9 @@ from .client import QwenConfig
 from .contracts import ExperimentResult, ExperimentSpec, Hypothesis, ResearchLimits, TaskSpec
 from .controller import ResearchController
 from .journal import atomic_json
-from .metrics import (MetricError, compute_metric, metric_direction, metric_spec,
-                      metric_task_type, output_format)
+from .metrics import (MetricError, compute_metric, fill_submission_columns, metric_direction,
+                      metric_spec, metric_task_type, output_contract,
+                      positive_class_from_text)
 from .planner import QwenPlanner
 from .algorithms import FAMILIES as ALGORITHM_FAMILIES, algorithm_schemas, available_algorithms
 from .preflight import write_config
@@ -93,7 +94,6 @@ def main(argv=None):
     # The metric and its direction are part of the recorded evaluation contract.
     config["metric"] = metric
     config["direction"] = direction
-    atomic_json(config_path, config)
     # Only families whose library imports in this environment are offered.
     allowed = tuple(name for name in available_algorithms()
                     if args.task_type in ALGORITHM_FAMILIES[name]["task_types"])
@@ -113,16 +113,30 @@ def main(argv=None):
                            "bounds/options; unknown or out-of-bounds parameters are rejected."})
     _, _, _, _, y, _ = load_frames(config)
     classes = tuple(sorted(y.unique())) if args.task_type == "classification" else ()
-    submission_format = output_format(metric, len(classes)) if classes else {"kind": "number"}
-    if args.task_type == "regression":
-        rule = PredictionRule("number")
-    elif submission_format["kind"] == "probability":
-        rule = PredictionRule("probability")
-    else:
-        rule = PredictionRule("label", classes)
+    # Bind the submission template to the metric before any training starts:
+    # probability metrics need per-class columns (or an explicit positive class),
+    # and an incompatible template fails loudly instead of publishing answers
+    # with a different meaning (e.g. argmax labels under a LogLoss metric).
+    import pandas as pd
+    task_text = args.task_description.read_text(encoding="utf-8") if args.task_description else None
+    sample_columns = pd.read_csv(args.data / "sample_submission.csv", nrows=0).columns.tolist()
+    test_columns = pd.read_csv(args.data / "test.csv", nrows=0).columns.tolist()
+    try:
+        contract = output_contract(sample_columns, test_columns, args.target, args.task_type,
+                                   metric, classes, positive_class_from_text(task_text))
+    except MetricError as exc:
+        raise DataError(str(exc)) from None
+    config["output_contract"] = contract
+    atomic_json(config_path, config)
+    rules = {}
+    for column in contract["output_columns"]:
+        rules[column] = (PredictionRule("probability") if contract["prediction_kind"] == "probability"
+                         else PredictionRule("number") if contract["prediction_kind"] == "number"
+                         else PredictionRule("label", tuple(str(value) for value in classes)))
     schema = SubmissionSchema.from_sample(args.data / "sample_submission.csv",
-        id_columns=tuple(c for c in __import__("pandas").read_csv(args.data / "sample_submission.csv", nrows=0).columns
-                         if c != args.target), rules={args.target: rule})
+        id_columns=tuple(contract["id_columns"]), rules=rules,
+        probability_sum_columns=tuple(contract["output_columns"])
+            if len(contract["probability_columns"]) > 1 else ())
     write_config(schema, task.task_id, run / "preflight-config.json")
     runner = TabularRunner(config_path, run / "experiments", threads=args.threads, memory_gb=args.memory_gb,
                            baseline_from=args.baseline_from)
@@ -165,7 +179,8 @@ def main(argv=None):
     blend = None
     if summary.best_result is not None and args.seconds - (time.monotonic() - started) > 30:
         try:
-            blend = blend_published_experiments(task, publisher, publications, y=y)
+            blend = blend_published_experiments(task, publisher, publications, y=y,
+                                                contract=config.get("output_contract"))
             if blend and blend.get("status") == "ensemble_published":
                 print("BLEND", blend["members"], "oof", blend["ensemble_oof_score"], flush=True)
         except Exception as exc:
@@ -201,23 +216,53 @@ def main(argv=None):
 def _publish_fallback_submission(task, config, schema, publisher, run, y, metric, classes):
     """Guarantee a correct submission.csv even when every experiment failed.
 
-    The constant predictor (median target or the most frequent class) is a real
-    prediction computed from training rows only; it is published through the
-    same schema validation and atomic replace as any model candidate and is
-    recorded as statistical_fallback in the run result.
+    The constant predictor is a real prediction computed from fit rows only
+    (median target, the most frequent class, or class frequencies for
+    probability templates); the validation score of that constant is computed
+    on validation rows against fit-row statistics, so the reported fallback
+    score contains no leakage. It is published through the same schema
+    validation and atomic replace as any model candidate and is recorded as
+    statistical_fallback in the run result.
     """
     import numpy as np
     try:
         _, sample, _, _, _, _ = load_frames(config)
+        contract = config.get("output_contract")
+        if contract is None:
+            contract = {"target": task.target, "output_columns": [task.target],
+                        "prediction_kind": "number" if task.task_type == "regression" else "label",
+                        "probability_columns": {}}
+        fit_rows = y.iloc[config["train_indices"]]
+        truth = y.iloc[config["valid_indices"]]
+        constant = None
+        prior = None
         if task.task_type == "regression":
-            constant = float(y.median())
-            truth = y.iloc[config["valid_indices"]].to_numpy(dtype="float64")
-            score = compute_metric(metric, truth, np.full(len(truth), constant))
+            constant = float(fit_rows.median())
+            prediction = np.full(len(truth), constant)
+            score = compute_metric(metric, truth.to_numpy(dtype="float64"), prediction)
         else:
-            constant = str(y.value_counts().idxmax())
-            truth = y.iloc[config["valid_indices"]]
-            score = compute_metric(metric, truth, [constant] * len(truth), classes=list(classes))
-        sample[task.target] = constant
+            # Class prior from fit rows only: the fallback score on validation
+            # rows never sees validation targets (no leakage).
+            frequencies = fit_rows.astype(str).value_counts(normalize=True)
+            order = [str(value) for value in classes]
+            constant = str(fit_rows.astype(str).value_counts().idxmax())
+            prior = np.asarray([[float(frequencies.get(label, 0.0)) for label in order]],
+                               dtype="float64")
+            prior = prior / prior.sum(axis=1, keepdims=True)
+            prediction = (np.repeat(prior, len(truth), axis=0)
+                          if contract["prediction_kind"] == "probability"
+                          else np.asarray([constant] * len(truth)))
+            score = compute_metric(metric, truth.astype(str), prediction, classes=list(classes))
+        # Fill the template's output columns per the contract: per-class
+        # frequencies for probability templates, argmax of the same prior (the
+        # most frequent class) for label templates, the constant for regression.
+        if task.task_type == "regression":
+            fill_submission_columns(sample, contract,
+                                    regression_values=np.full(len(sample), constant))
+        else:
+            fill_submission_columns(sample, contract,
+                                    probabilities=np.repeat(prior, len(sample), axis=0),
+                                    classes=classes)
         # The publisher only accepts candidates inside the artifacts directory.
         directory = Path(publisher.artifacts_root) / "fallback"
         directory.mkdir(parents=True, exist_ok=True)
@@ -230,11 +275,13 @@ def _publish_fallback_submission(task, config, schema, publisher, run, y, metric
             "constant", {}, "Гарантированный корректный CSV"))
         result = ExperimentResult("fallback", "succeeded", task.metric, task.validation_id,
             score=score, duration_s=0.0,
-            diagnostics={"source": "statistical_fallback", "metric": metric},
+            diagnostics={"source": "statistical_fallback", "metric": metric,
+                         "statistics_source": "fit_rows_only"},
             artifacts={"submission": str(csv_path.resolve())})
         publisher(spec, result)
         print("FALLBACK submission published with a constant predictor", flush=True)
         return {"status": "published", "constant": constant, "score": score,
+                "statistics_source": "fit_rows_only",
                 "submission": str(csv_path.resolve())}
     except Exception as exc:
         print("FALLBACK failed:", type(exc).__name__, exc, flush=True)

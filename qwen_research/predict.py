@@ -28,9 +28,14 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
     if metadata.get("target", target) != target or metadata.get("task_type", task_type) != task_type:
         raise DataError("Target/task type conflict with model metadata")
     sample = pd.read_csv(sample_path, dtype=str, keep_default_na=False)
-    if target not in sample or len(sample.columns) < 2:
-        raise DataError("Template needs target and ID columns")
-    ids = [c for c in sample if c != target]
+    # Wide probability templates keep one output column per class; the trained
+    # contract (metadata) records which column belongs to which class.
+    probability_columns = {str(k): str(v)
+                           for k, v in (metadata.get("probability_columns") or {}).items()}
+    output_columns = [str(c) for c in (metadata.get("output_columns") or [target])]
+    if not set(output_columns) <= set(sample.columns) or len(sample.columns) < 2:
+        raise DataError("Template needs prediction and ID columns")
+    ids = [c for c in sample if c not in output_columns]
     frame = pd.read_csv(test_path, dtype={c: str for c in ids})
     if any(c not in frame for c in ids) or not sample[ids].equals(frame[ids]):
         raise DataError("Test IDs and order must match the template")
@@ -58,7 +63,7 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         model.load_model(str(model_file))
         if list(model.feature_names_) != columns:
             raise DataError("Model feature names conflict with metadata")
-        if task_type == "classification" and metric and metadata.get("output_format") == "probability":
+        if task_type == "classification" and metric and probability_columns:
             probabilities = np.asarray(model.predict_proba(x), dtype="float64")
             classes = [str(value) for value in model.classes_]
         else:
@@ -72,7 +77,7 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         if (not hasattr(bundle, "predict") or getattr(bundle, "algorithm", None) != algorithm
                 or bundle.task_type != task_type or list(bundle.feature_columns) != columns):
             raise DataError("Saved model bundle conflicts with metadata")
-        if task_type == "classification" and metric and metadata.get("output_format") == "probability":
+        if task_type == "classification" and metric and probability_columns:
             probabilities, classes = bundle.predict_proba(x)
         else:
             predictions = bundle.predict(x).reshape(-1)
@@ -88,16 +93,22 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         if probabilities is None:
             predictions = predictions.astype(str)
     if probabilities is not None:
-        from .metrics import align_probability_matrix, final_prediction_values
+        from .metrics import align_probability_matrix, fill_submission_columns
         probabilities = align_probability_matrix(probabilities, classes, sorted(classes))
-        predictions = final_prediction_values(metric, sorted(classes), probabilities=probabilities)
-    sample[target] = predictions
-    if probabilities is not None:
-        rule = PredictionRule("probability")
+        contract = {"target": target, "output_columns": output_columns,
+                    "prediction_kind": "probability", "probability_columns": probability_columns}
+        fill_submission_columns(sample, contract, probabilities=probabilities,
+                                classes=sorted(classes))
+        rules = {column: PredictionRule("probability") for column in output_columns}
+        probability_sum_columns = tuple(output_columns) if len(output_columns) > 1 else ()
     else:
+        sample[target] = predictions
         rule = PredictionRule("number") if task_type == "regression" else PredictionRule(
             "label", tuple(str(c) for c in classes))
-    schema = SubmissionSchema.from_sample(sample_path, id_columns=tuple(ids), rules={target: rule})
+        rules = {target: rule}
+        probability_sum_columns = ()
+    schema = SubmissionSchema.from_sample(sample_path, id_columns=tuple(ids), rules=rules,
+                                          probability_sum_columns=probability_sum_columns)
     output = Path(output_path).resolve()
     if output.suffix.lower() != ".csv":
         raise DataError("Prediction output must be a .csv file")

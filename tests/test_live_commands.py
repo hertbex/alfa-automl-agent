@@ -40,7 +40,7 @@ class LiveCommandTests(unittest.TestCase):
             with patch.dict(os.environ, {}, clear=True), contextlib.redirect_stderr(io.StringIO()):
                 code = main(["plan", "--task", str(Path(directory) / "absent.json"), "--output", str(output)])
             self.assertEqual(code, 1)
-            self.assertEqual(output.read_text(), "existing artifact")
+            self.assertEqual(output.read_text(encoding="utf-8"), "existing artifact")
 
     def test_invalid_input_is_rejected_before_any_request(self):
         env = {"OPENAI_API_KEY": "unit-test-secret", "OPENAI_BASE_URL": "https://unit-test.invalid/v1",

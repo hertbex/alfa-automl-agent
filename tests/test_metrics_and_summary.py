@@ -19,7 +19,7 @@ from qwen_research.dictionary import read_dictionary
 from qwen_research.run_summary import summarize_run, write_summary
 from qwen_research.tabular import prepare_data, CatBoostRunner, DataError
 from qwen_research.predict import predict_saved
-from qwen_research.submission import PredictionRule, SubmissionSchema, inspect_submission
+from qwen_research.submission import PredictionRule, SubmissionPublisher, SubmissionSchema, inspect_submission
 from qwen_research.algorithms import FAMILIES, available_algorithms
 from qwen_research.journal import atomic_json
 
@@ -128,16 +128,21 @@ class ObservabilityTests(unittest.TestCase):
 
 
 def _schema(sample_path, target, metric, classes):
-    from qwen_research.metrics import output_format
-    ids = tuple(c for c in pd.read_csv(sample_path, nrows=0).columns if c != target)
-    fmt = output_format(metric, len(classes)) if classes else {"kind": "number"}
-    if not classes:
-        rule = PredictionRule("number")
-    elif fmt["kind"] == "probability":
+    from qwen_research.metrics import output_contract
+    sample_columns = pd.read_csv(sample_path, nrows=0).columns.tolist()
+    test_columns = pd.read_csv(sample_path.parent / 'test.csv', nrows=0).columns.tolist()
+    contract = output_contract(sample_columns, test_columns, target,
+                               METRICS[metric].task_type, metric, classes)
+    if contract["prediction_kind"] == "probability":
         rule = PredictionRule("probability")
+    elif contract["prediction_kind"] == "number":
+        rule = PredictionRule("number")
     else:
         rule = PredictionRule("label", tuple(classes))
-    return SubmissionSchema.from_sample(sample_path, id_columns=ids, rules={target: rule})
+    return SubmissionSchema.from_sample(sample_path, id_columns=tuple(contract["id_columns"]),
+        rules={column: rule for column in contract["output_columns"]},
+        probability_sum_columns=tuple(contract["output_columns"])
+            if len(contract["probability_columns"]) > 1 else ())
 
 
 class TrainingContractIntegration(unittest.TestCase):
@@ -175,15 +180,21 @@ class TrainingContractIntegration(unittest.TestCase):
 
     def _check_probability_training(self, algorithm):
         # Actual training on an isolated fixture, not a product dataset or quality claim.
+        # Multiclass LogLoss publishes one probability column per class; the wide
+        # template below is the only valid shape for that metric.
         with tempfile.TemporaryDirectory() as d:
             root = Path(d); rng = np.random.default_rng(23)
             train = pd.DataFrame({'id':range(180),'x':rng.normal(size=180),'target':['b','a','c']*60})
             test = pd.DataFrame({'id':range(1000,1012),'x':rng.normal(size=12)})
-            sample = pd.DataFrame({'id':test.id,'target':'a'})
+            sample = pd.DataFrame({'id':test.id,'prob_a':0.,'prob_b':0.,'prob_c':0.})
             train.to_csv(root/'train.csv', index=False); test.to_csv(root/'test.csv', index=False)
             sample.to_csv(root/'sample_submission.csv', index=False)
             config = prepare_data(root, 'target', 'classification', root/'config.json')
             config['metric'] = 'LogLoss'; config['direction'] = 'minimize'
+            from qwen_research.metrics import output_contract
+            contract = output_contract(list(sample.columns), ['id','x'], 'target',
+                                       'classification', 'LogLoss', ['a','b','c'])
+            config['output_contract'] = contract
             atomic_json(root/'config.json', config)
             runner = CatBoostRunner(root/'config.json', root/'experiments', threads=1)
             family = FAMILIES[algorithm]
@@ -202,6 +213,25 @@ class TrainingContractIntegration(unittest.TestCase):
             predict_saved(out, root/'test.csv', root/'sample_submission.csv', saved, threads=1)
             pd.testing.assert_frame_equal(pd.read_csv(saved), pd.read_csv(out/'candidate.csv'))
 
+    def test_single_column_multiclass_probability_template_is_rejected(self):
+        # REVIEW P1 regression: argmax labels under a LogLoss metric silently
+        # changed the meaning of the submission; an incompatible template must
+        # fail loudly instead of publishing labels under a probability metric.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); rng = np.random.default_rng(7)
+            pd.DataFrame({'id':range(180),'x':rng.normal(size=180),
+                          'target':['b','a','c']*60}).to_csv(root/'train.csv', index=False)
+            pd.DataFrame({'id':[1000,1001],'x':[-1.,1.]}).to_csv(root/'test.csv', index=False)
+            (root/'sample_submission.csv').write_text('id,target\n1000,a\n1001,a\n')
+            config = prepare_data(root, 'target', 'classification', root/'config.json')
+            config['metric'] = 'LogLoss'; config['direction'] = 'minimize'
+            atomic_json(root/'config.json', config)
+            runner = CatBoostRunner(root/'config.json', root/'experiments', threads=1)
+            result = runner._launch('fixture', 'catboost', {'iterations':50,'depth':3}, 60,
+                                    champion_score=1e9)
+            self.assertEqual(result['status'], 'failed')
+            self.assertIn('probabilit', str(result.get('error', '')))
+
     def test_rare_class_is_not_silently_dropped(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -210,6 +240,67 @@ class TrainingContractIntegration(unittest.TestCase):
             (root/'sample_submission.csv').write_text('id,target\n100,a\n')
             with self.assertRaisesRegex(DataError, 'Rare class'):
                 prepare_data(root, 'target', 'classification', root/'config.json')
+
+
+class StatisticalFallbackTests(unittest.TestCase):
+    """REVIEW leak fix: fallback statistics come from fit rows only."""
+
+    def _fixture(self, root, target_values):
+        import numpy as np
+        rng = np.random.default_rng(11)
+        pd.DataFrame({'id': range(len(target_values)), 'x': rng.normal(size=len(target_values)),
+                      'target': target_values}).to_csv(root/'train.csv', index=False)
+        pd.DataFrame({'id': [900, 901], 'x': [0., 1.]}).to_csv(root/'test.csv', index=False)
+        (root/'sample_submission.csv').write_text('id,target\n900,0\n901,0\n')
+        return pd.Series(target_values)
+
+    def test_regression_fallback_uses_fit_rows_median_not_all_rows(self):
+        from qwen_research.contracts import TaskSpec
+        from qwen_research.train import _publish_fallback_submission
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            y = self._fixture(root, [1.0]*60 + [10.0]*60)
+            config = prepare_data(root, 'target', 'regression', root/'config.json')
+            config['metric'] = 'RMSE'; config['direction'] = 'minimize'
+            # Fit rows hold only 1.0 targets; the median of ALL rows would be 5.5.
+            config['train_indices'] = list(range(60))
+            config['valid_indices'] = list(range(60, 90))
+            atomic_json(root/'config.json', config)
+            task = TaskSpec('fallback-fixture', 'regression', 'target', 'RMSE', 'minimize',
+                            'fixed', ('catboost',))
+            schema = _schema(root/'sample_submission.csv', 'target', 'RMSE', ())
+            publisher = SubmissionPublisher(task, schema, artifacts_root=root/'experiments',
+                                            output_path=root/'submission.csv')
+            info = _publish_fallback_submission(task, config, schema, publisher,
+                                                root/'run', y, 'RMSE', ())
+            self.assertEqual(info['status'], 'published')
+            self.assertEqual(info['constant'], 1.0)  # fit rows only, never 5.5
+            self.assertEqual(info['statistics_source'], 'fit_rows_only')
+            # Reported score: RMSE of the fit-row constant against valid rows (10.0).
+            self.assertAlmostEqual(info['score'], 9.0)
+
+    def test_label_fallback_uses_fit_rows_majority(self):
+        from qwen_research.contracts import TaskSpec
+        from qwen_research.train import _publish_fallback_submission
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            y = self._fixture(root, ['a']*60 + ['b']*60)
+            config = prepare_data(root, 'target', 'classification', root/'config.json')
+            config['metric'] = 'Macro F1'; config['direction'] = 'maximize'
+            config['train_indices'] = list(range(60))       # only 'a' rows
+            config['valid_indices'] = list(range(60, 90))   # only 'b' rows
+            atomic_json(root/'config.json', config)
+            task = TaskSpec('fallback-fixture', 'classification', 'target', 'Macro F1',
+                            'maximize', 'fixed', ('catboost',))
+            schema = _schema(root/'sample_submission.csv', 'target', 'Macro F1', ['a', 'b'])
+            publisher = SubmissionPublisher(task, schema, artifacts_root=root/'experiments',
+                                            output_path=root/'submission.csv')
+            info = _publish_fallback_submission(task, config, schema, publisher,
+                                                root/'run', y, 'Macro F1', ('a', 'b'))
+            self.assertEqual(info['status'], 'published')
+            self.assertEqual(info['constant'], 'a')  # majority of fit rows only
+            published = pd.read_csv(root/'submission.csv')
+            self.assertEqual(published['target'].tolist(), ['a', 'a'])
 
 
 if __name__ == '__main__':

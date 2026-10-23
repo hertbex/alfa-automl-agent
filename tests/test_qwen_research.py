@@ -271,7 +271,7 @@ class ControllerTests(unittest.TestCase):
         return control.run(task_spec or task())
 
     def events(self, summary):
-        return [json.loads(line) for line in (Path(summary.run_directory) / "events.jsonl").read_text().splitlines()]
+        return [json.loads(line) for line in (Path(summary.run_directory) / "events.jsonl").read_text(encoding="utf-8").splitlines()]
 
     def test_minimization_retains_best_and_records_rejections(self):
         published = []
@@ -282,7 +282,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(published, [10, 9])
         self.assertEqual(summary.experiments, 3)
         self.assertEqual(summary.reason, "planner_stop")
-        saved = json.loads((Path(summary.run_directory) / "champion.json").read_text())
+        saved = json.loads((Path(summary.run_directory) / "champion.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["result"]["score"], 9)
         self.assertTrue((Path(summary.run_directory) / "report.md").is_file())
         self.assertTrue(any(e["event"] == "rejected" for e in self.events(summary)))
@@ -366,7 +366,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(fired, [1])
         self.assertEqual(summary.best_result.score, 9)
         events = [json.loads(line) for line in
-                  (Path(summary.run_directory) / "events.jsonl").read_text().splitlines()]
+                  (Path(summary.run_directory) / "events.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertTrue(any(e["event"] == "baseline_fallback_published" for e in events))
 
     def test_baseline_success_does_not_trigger_fallback_callback(self):
@@ -429,7 +429,7 @@ class ControllerTests(unittest.TestCase):
     def test_errors_and_diagnostics_do_not_leak_api_keys(self):
         runner = Runner(10, RuntimeError("key=" + SECRET))
         summary = self.run_research(runner, Transport(proposal(), STOP))
-        contents = "".join(p.read_text() for p in Path(summary.run_directory).iterdir())
+        contents = "".join(p.read_text(encoding="utf-8") for p in Path(summary.run_directory).iterdir())
         self.assertNotIn(SECRET, contents)
         self.assertIn("[REDACTED]", contents)
         self.assertNotIn("reasoning_content", contents)

@@ -241,11 +241,14 @@ def align_probability_matrix(matrix, source_classes, target_classes):
 
 
 def final_prediction_values(name, classes, *, regression_values=None, probabilities=None):
-    """Convert model outputs into the values written to a submission column.
+    """Convert model outputs into the values written to a single submission column.
 
     Label metrics publish argmax labels; binary probability metrics publish the
     positive-class column (the lexicographically second class); regression
-    publishes the numeric values after any inverse target transform.
+    publishes the numeric values after any inverse target transform. Multiclass
+    probability metrics cannot be expressed in one column: use a template with
+    one probability column per class (see output_contract) instead of argmax
+    labels, which would silently change the meaning of the submission.
     """
     spec = metric_spec(name)
     if spec.task_type == "regression":
@@ -259,18 +262,24 @@ def final_prediction_values(name, classes, *, regression_values=None, probabilit
     if len(order) < 2 or len(set(order)) != len(order):
         raise MetricError("Classification submissions need at least two unique classes")
     matrix = _probability_matrix(probabilities, int(np.asarray(probabilities).shape[0]), order)
-    if output_format(name, len(order))["kind"] == "probability":
+    if spec.requires_probabilities:
+        if len(order) != 2:
+            raise MetricError(
+                f"Metric {name} needs one probability column per class ({len(order)} classes); "
+                "a single target column cannot hold a class-probability matrix")
         return matrix[:, 1].copy()
     return np.asarray([order[position] for position in matrix.argmax(axis=1)])
 
 
 def output_format(name, class_count) -> Dict[str, str]:
-    """Submission column format demanded by the metric and the template shape.
+    """Submission column format demanded by the metric.
 
-    Returns {"kind": "number"|"label"|"probability", "note": str}. Binary
-    ROC-AUC/LogLoss publish the positive-class probability; multiclass
-    probability metrics cannot fit a single-column template, so they publish
-    labels while validation still uses probabilities internally.
+    Returns {"kind": "number"|"label"|"probability", "note": str}. Probability
+    metrics (ROC-AUC, LogLoss) always need probabilities in the submission:
+    binary tasks publish the positive-class probability in a single column,
+    multiclass tasks need one probability column per class as declared by the
+    template (see output_contract). A single-column multiclass probability
+    template is rejected instead of being replaced with argmax labels.
     """
     spec = metric_spec(name)
     if spec.task_type == "regression":
@@ -280,10 +289,123 @@ def output_format(name, class_count) -> Dict[str, str]:
     if class_count == 2:
         return {"kind": "probability",
                 "note": "single column holds the positive-class probability "
-                        + "(the lexicographically second class)"}
-    return {"kind": "label",
-            "note": "single-column template cannot hold a class-probability matrix; "
-                    "labels are published while selection used probabilities"}
+                        + "(the lexicographically second class unless the template "
+                        + "declares another positive class)"}
+    return {"kind": "probability",
+            "note": "the template must contain one probability column per class "
+                    "(exact class names or prob_<class>); a single target column "
+                    "cannot express multiclass probabilities"}
+
+
+def output_contract(sample_columns, test_columns, target, task_type, metric,
+                    classes=(), positive_class=None) -> Dict[str, object]:
+    """Bind the submission template to the metric before any training starts.
+
+    ID columns are template columns also present in test.csv; everything else
+    is an output column. Label/numeric metrics must expose exactly the target
+    column. Probability metrics either use one column per class (exact class
+    names or prob_<class>) or, for binary tasks, a single column bound to an
+    explicit positive class (or 0/1 labels). Anything ambiguous is an error:
+    the meaning of the submission is never silently changed.
+    """
+    columns = [str(value) for value in sample_columns or ()]
+    if len(columns) != len(set(columns)) or not columns:
+        raise MetricError("Submission template columns must be unique and nonempty")
+    known = {str(value) for value in test_columns or ()}
+    ids = [column for column in columns if column in known and column != target]
+    outputs = [column for column in columns if column not in ids]
+    if not ids or not outputs:
+        raise MetricError("Submission template needs explicit ID and prediction columns")
+    spec = metric_spec(metric)
+    if spec.task_type != task_type:
+        raise MetricError(f"Metric {metric} does not belong to task type {task_type}")
+    if not spec.requires_probabilities:
+        if outputs != [target]:
+            raise MetricError("Label/numeric template must have one target output column")
+        return {"target": target, "id_columns": ids, "output_columns": outputs,
+                "prediction_kind": "number" if task_type == "regression" else "label",
+                "probability_columns": {}, "metric": metric}
+    labels = sorted(str(value) for value in classes or ())
+    if len(labels) < 2:
+        raise MetricError("Probability output needs at least two training classes")
+    mapping: Dict[str, str] = {}
+    if len(outputs) == 1 and len(labels) == 2:
+        positive = (str(positive_class) if positive_class is not None
+                    else ("1" if labels == ["0", "1"] else None))
+        if positive not in labels:
+            raise MetricError("Single probability column needs an explicit positive class "
+                              "(or 0/1 labels)")
+        mapping[outputs[0]] = positive
+    else:
+        # No guessing of p0/p1 indices: exact label names or prob_<label> only.
+        for column in outputs:
+            label = column if column in labels else column.removeprefix("prob_")
+            if label not in labels or label in mapping.values():
+                raise MetricError("Probability columns must identify classes unambiguously")
+            mapping[column] = label
+        if set(mapping.values()) != set(labels):
+            raise MetricError("Probability template must contain every class")
+    return {"target": target, "id_columns": ids, "output_columns": outputs,
+            "prediction_kind": "probability", "probability_columns": mapping,
+            "metric": metric}
+
+
+def fill_submission_columns(sample, contract, *, regression_values=None,
+                            probabilities=None, classes=None):
+    """Fill every template output column from model outputs per the contract.
+
+    `probabilities` must be a matrix aligned to `classes` (the canonical sorted
+    order used across the pipeline). Multiclass probability templates get one
+    column per class; binary single-column templates get the declared positive
+    class probability; label templates get argmax labels; regression gets the
+    numeric values. Returns the filled sample.
+    """
+    if not isinstance(contract, dict):
+        raise MetricError("A validated output contract is required to fill a submission")
+    outputs = [str(value) for value in contract.get("output_columns") or ()]
+    kind = str(contract.get("prediction_kind") or "")
+    missing = [column for column in outputs if column not in sample.columns]
+    if missing or not outputs:
+        raise MetricError("Submission template is missing contract output columns")
+    if kind == "number":
+        if regression_values is None:
+            raise MetricError("Regression submissions need numeric values")
+        values = np.asarray(regression_values, dtype="float64").reshape(-1)
+        if len(values) != len(sample):
+            raise MetricError("Regression predictions do not match the template row count")
+        if not np.isfinite(values).all():
+            raise MetricError("Regression predictions contain NaN or infinite values")
+        sample[outputs[0]] = values
+        return sample
+    order = [str(value) for value in classes or ()]
+    if len(order) < 2 or len(set(order)) != len(order):
+        raise MetricError("Classification submissions need at least two unique classes")
+    matrix = _probability_matrix(probabilities, int(np.asarray(probabilities).shape[0]), order)
+    mapping = {str(column): str(label)
+               for column, label in (contract.get("probability_columns") or {}).items()}
+    if kind == "probability":
+        if not mapping or any(column not in outputs or label not in order
+                              for column, label in mapping.items()):
+            raise MetricError("Contract probability columns do not match the template classes")
+        for column, label in mapping.items():
+            sample[column] = matrix[:, order.index(label)].copy()
+        return sample
+    if kind == "label":
+        if outputs != [contract.get("target")]:
+            raise MetricError("Label template must have one target output column")
+        sample[outputs[0]] = np.asarray(
+            [order[position] for position in matrix.argmax(axis=1)])
+        return sample
+    raise MetricError(f"Unknown prediction kind {kind!r}")
+
+
+def positive_class_from_text(text):
+    """Extract an explicit positive class from a task description, or None."""
+    if not isinstance(text, str):
+        return None
+    match = re.search(r"(?im)^\s*(?:positive_class|positive class|положительный класс)"
+                      r"\s*[:=]\s*[`'\"]?([^`'\"\n]+)", text)
+    return match.group(1).strip() if match else None
 
 
 # ---------------------------------------------------------------------------

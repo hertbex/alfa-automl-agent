@@ -68,7 +68,7 @@ class PreflightTests(unittest.TestCase):
             check(self.config, self.csv)
 
     def test_duplicate_keys_unknown_fields_and_bad_rules_fail_closed(self):
-        original = self.config.read_text()
+        original = self.config.read_text(encoding="utf-8")
         for change in (lambda d: dict(d, extra=True),
                        lambda d: dict(d, id_columns="id"),
                        lambda d: dict(d, version=True),
@@ -81,7 +81,7 @@ class PreflightTests(unittest.TestCase):
             load_config(self.config)
 
     def test_relative_sample_paths_are_relative_to_config_not_working_directory(self):
-        data = json.loads(self.config.read_text())
+        data = json.loads(self.config.read_text(encoding="utf-8"))
         data["sample_submission"] = "sample.csv"
         self.config.write_text(json.dumps(data))
         self.assertTrue(check(self.config, self.csv)["csv_format_valid"])
@@ -97,10 +97,10 @@ class PreflightTests(unittest.TestCase):
         before = {p: p.read_bytes() for p in paths}
         report = check(self.config, self.csv)
         output, md = export_report(report, self.root / "report", protected_paths=paths)
-        self.assertEqual(json.loads(output.read_text())["submission"]["sha256"],
+        self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["submission"]["sha256"],
                          hashlib.sha256(before[self.csv]).hexdigest())
-        self.assertNotIn("001,3", md.read_text())
-        self.assertNotIn("001,3", output.read_text())
+        self.assertNotIn("001,3", md.read_text(encoding="utf-8"))
+        self.assertNotIn("001,3", output.read_text(encoding="utf-8"))
         for p in paths:
             self.assertEqual(p.read_bytes(), before[p])
 
@@ -109,7 +109,7 @@ class PreflightTests(unittest.TestCase):
         target.write_text("trusted input")
         with self.assertRaises(PreflightError):
             export_report(check(self.config, self.csv), self.root, protected_paths=(target,))
-        self.assertEqual(target.read_text(), "trusted input")
+        self.assertEqual(target.read_text(encoding="utf-8"), "trusted input")
 
     def test_csv_snapshot_stays_valid_when_original_is_modified(self):
         original = self.csv.read_bytes()
@@ -137,7 +137,7 @@ class PreflightTests(unittest.TestCase):
         self.csv.write_text("id,target\n001,NaN\n002,4\n")
         invalid = subprocess.run(args, capture_output=True, text=True, timeout=10)
         self.assertEqual(invalid.returncode, 1, invalid.stderr)
-        self.assertEqual(json.loads((self.root / "report/preflight.json").read_text())["exit_code"], 1)
+        self.assertEqual(json.loads((self.root / "report/preflight.json").read_text(encoding="utf-8"))["exit_code"], 1)
         self.config.write_text("broken config")
         bad_config = subprocess.run(args, capture_output=True, text=True, timeout=10)
         self.assertEqual(bad_config.returncode, 2)

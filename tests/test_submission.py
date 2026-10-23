@@ -227,10 +227,10 @@ class SubmissionTests(unittest.TestCase):
         summary = ResearchController(QwenPlanner(client), Runner(), run_directory=self.root / "runs",
             on_accept=publisher, limits=ResearchLimits(total_seconds=60, reserve_seconds=10)).run(self.task)
         self.assertEqual(summary.best_result.experiment_id, "e000")
-        self.assertEqual(self.output.read_text(), "id,target\n001,4\n002,5\n")
-        events = [json.loads(line) for line in (Path(summary.run_directory) / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(self.output.read_text(encoding="utf-8"), "id,target\n001,4\n002,5\n")
+        events = [json.loads(line) for line in (Path(summary.run_directory) / "events.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(sum(e["event"] == "publish_failed" for e in events), 2)
-        champion = json.loads((Path(summary.run_directory) / "champion.json").read_text())
+        champion = json.loads((Path(summary.run_directory) / "champion.json").read_text(encoding="utf-8"))
         self.assertEqual(champion["result"]["experiment_id"], "e000")
 
 
