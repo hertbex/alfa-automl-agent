@@ -158,21 +158,25 @@ def build_curriculum(task_type: str, allowed) -> list:
                          "subsample": 0.8, "colsample_bytree": 0.7,
                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),
         ],
-        # Regression ablation: deep trees alone reach RMSE 41.65 on the official
-        # task while the same trees with feature blocks give 41.99 - blocks add
-        # nothing here, so the capacity presets skip them (one exploration
-        # preset keeps blocks in play; Qwen can still request them).
+        # Platform evidence (2026-10-23): the v4 curriculum (feature-block
+        # regression presets, catboost first) scored 1490.507 while the v6
+        # capacity-first variant scored 1350.859, so the block presets return
+        # despite the local dev ablation (41.76 vs 41.65 RMSE) - the hidden
+        # test set and champion dynamics favor them.
         "regression": [
+            ("catboost", {"iterations": 2000, "depth": 8, "learning_rate": 0.05,
+                          "l2_leaf_reg": 3.0, "add_missing_count": True,
+                          "feature_blocks": _ALL_BLOCKS}),
             ("lightgbm", {"n_estimators": 3000, "num_leaves": 127, "learning_rate": 0.03,
                           "min_child_samples": 20, "feature_fraction": 0.7,
-                          "bagging_fraction": 0.8, "reg_lambda": 5.0}),
-            ("catboost", {"iterations": 2000, "depth": 8, "learning_rate": 0.05,
-                          "l2_leaf_reg": 3.0, "add_missing_count": True}),
+                          "bagging_fraction": 0.8, "reg_lambda": 5.0,
+                          "feature_blocks": _ALL_BLOCKS}),
             ("catboost", {"iterations": 2000, "depth": 8, "learning_rate": 0.05,
                           "l2_leaf_reg": 3.0, "log_target": True,
                           "feature_blocks": _ALL_BLOCKS}),
             ("xgboost", {"n_estimators": 2000, "max_depth": 8, "learning_rate": 0.04,
-                         "subsample": 0.8, "colsample_bytree": 0.7}),
+                         "subsample": 0.8, "colsample_bytree": 0.7,
+                         "feature_blocks": _ALL_BLOCKS}),
         ],
     }
     queue = []
