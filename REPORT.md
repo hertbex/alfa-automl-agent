@@ -1139,3 +1139,57 @@ predict.py честно отказывает для моделей с feature_bl
 опубликованный submission.csv); прирост регрессии скромнее прогноза research
 (−2.3 против −10..−14) — уточнение панельного ключа проверяется отдельным
 замером; Docker/Linux не проверен.
+
+## Session 020 - 2026-10-23 - Copilot collaboration plan and environment check
+
+**Task:** create a structured operating plan for using Copilot alongside GLM in
+OpenCode, with Copilot limited to independent review, ML experiment analysis,
+and offline/platform checks.
+
+**Implemented:** the plan was saved outside the repository in the Copilot
+session folder. It records the current architecture, T21/T22/T23/T24/T15
+priorities, handoff protocol, evidence requirements, and the PDF path supplied
+by the user as the source for hackathon constraints.
+
+**Checks actually run:** repository structure, git status and recent commits
+were inspected; dependency-free `compileall` passed for the Python entrypoints
+and `qwen_research`.
+
+**Blocked checks:** `pytest` is not installed in the active Python 3.15
+environment. A project virtual environment was created, but installing the
+pinned local dependencies failed while building NumPy 1.26.4 because this
+Python/toolchain has no compatible wheel and `vswhere.exe`/a working MSVC
+compiler was unavailable. No API or platform submission was run.
+
+**Remaining integration point:** repeat the offline test suite in the project's
+supported Python/Linux environment, then perform T21 baseline/curriculum
+comparison before any live-Qwen or submission run. No secrets were read or
+written.
+
+### Дополнение 1 (сессия 019) — абляции: фичи vs ёмкость
+
+Разложение прироста по компонентам (dev, официальные данные, offline):
+
+| Конфигурация | Регрессия RMSE | Классификация Macro F1 |
+|---|---|---|
+| Baseline (catboost 400/d6) | 44.07 | 0.6229 |
+| Deep lightgbm, без фичей (+веса для клс.) | **41.65** | 0.6640 |
+| Deep lightgbm + все фичи-блоки | 41.99 | **0.6745** |
+| Deep catboost + все фичи-блоки | 41.76 | 0.6531 |
+
+Выводы: (1) регрессия — весь прирост даёт ёмкость (глубина/итерации/early
+stopping), фичи-блоки на регрессии бесполезны (41.99 с фичами против 41.65
+без); (2) классификация — фичи дают измеримые +1.05 п.п. поверх ёмкости и
+весов; (3) калибровка множителей классов — самый стабильный компонент
+(+1.4…+3.2 п.п. на каждой конфигурации; профиль DoS x2.2, Worms x2.8,
+Fuzzers x0.36, Normal x0.6 совпал с прогнозом research). Пресеты curriculum
+обновлены: регрессия — ёмкостные пресеты без блоков (один разведочный с
+блоками и log_target), lightgbm первым (лучший замер + скорость);
+классификация — без изменений (блоки доказали вклад).
+
+Панельные entity-статистики на регрессии: механика корректна (строгий OOF,
+утечек нет, spearman(oof_mean, y)=+0.107 при покрытии 85%), но деревья при
+достаточной ёмкости извлекают те же закономерности сами. Прогноз research
+«RMSE −10…−14» требовал точной идентификации зданий (floor_area/year_built в
+ключе) — универсальный детектор стабильных колонк это не ловит (проверено
+экспериментально: грубые ключи по всем колонкам дают покрытие 0.8–9.7%).
