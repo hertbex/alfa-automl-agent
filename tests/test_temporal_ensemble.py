@@ -193,7 +193,7 @@ class WorkerMemberTests(unittest.TestCase):
         import numpy as np
         import pandas as pd
         from qwen_research.tabular import TabularRunner, prepare_data
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
             write_frames(root)
             config = prepare_data(str(root), "target", "regression", root / "config.json")

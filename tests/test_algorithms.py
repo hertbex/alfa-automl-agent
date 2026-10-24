@@ -269,7 +269,7 @@ class RunnerIntegrationTests(unittest.TestCase):
     def test_end_to_end_generic_training_publication_and_reload(self):
         if "hist_gradient_boosting" not in AVAILABLE:
             self.skipTest("sklearn unavailable")
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
             frames(root, classification=True)
             config = prepared(root, "classification")
@@ -324,7 +324,7 @@ class RunnerIntegrationTests(unittest.TestCase):
     def test_end_to_end_catboost_regression_still_works(self):
         if "catboost" not in AVAILABLE:
             self.skipTest("catboost unavailable")
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
             frames(root, classification=False)
             config = prepared(root, "regression")
@@ -346,7 +346,7 @@ class RunnerIntegrationTests(unittest.TestCase):
     def test_end_to_end_catboost_robust_loss(self):
         if "catboost" not in AVAILABLE:
             self.skipTest("catboost unavailable")
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
             frames(root, classification=False)
             config = prepared(root, "regression")

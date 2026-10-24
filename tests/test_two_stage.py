@@ -297,7 +297,7 @@ class RunnerIntegrationTests(unittest.TestCase):
     def test_regression_two_stage_end_to_end(self):
         if "lightgbm" not in AVAILABLE:
             self.skipTest("lightgbm unavailable")
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
             panel_frames(root)
             config = prepare_data(str(root), "target", "regression",
@@ -324,7 +324,7 @@ class RunnerIntegrationTests(unittest.TestCase):
     def test_classification_two_stage_end_to_end(self):
         if "lightgbm" not in AVAILABLE:
             self.skipTest("lightgbm unavailable")
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
             skewed_classification_frames(root)
             config = prepare_data(str(root), "target", "classification",
@@ -348,7 +348,7 @@ class RunnerIntegrationTests(unittest.TestCase):
     def test_regression_two_stage_rejects_target_transforms(self):
         if "lightgbm" not in AVAILABLE:
             self.skipTest("lightgbm unavailable")
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
             panel_frames(root)
             config = prepare_data(str(root), "target", "regression",

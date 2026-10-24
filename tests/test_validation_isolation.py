@@ -178,7 +178,7 @@ class LeakageTests(unittest.TestCase):
         self.assertGreater(prep_full.medians["value"], 1.0e8)
 
     def test_champion_run_produces_oof_on_the_fixed_rows(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
             frames(root, classification=True, rows=90)
             config = prepared(root, "classification")
@@ -269,7 +269,7 @@ class DirectiveGuardTests(unittest.TestCase):
 class ConfigImmutabilityTests(unittest.TestCase):
     def test_runner_run_does_not_rewrite_the_fixed_split_config(self):
         import hashlib
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
             frames(root, classification=True)
             config = prepared(root, "classification")
