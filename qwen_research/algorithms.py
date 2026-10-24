@@ -33,6 +33,8 @@ _OPTIONS = {
                      "bounds": (0.05, 5.0)},
     "quantile_alpha": {"task_types": ("regression",),
                        "bounds": (0.1, 0.9)},
+    "panel_two_stage": {"task_types": ("regression",), "type": _BOOL},
+    "classification_two_stage": {"task_types": ("classification",), "type": _BOOL},
     "feature_blocks": {"task_types": ("regression", "classification"),
                        "items": ("symmetric_pairs", "panel_target_stats",
                                  "group_numeric_stats", "missing_group_stats",
@@ -120,7 +122,7 @@ FAMILIES = {
 
 CATBOOST = "catboost"
 GENERIC_OPTIONS = ("add_missing_count", "log_target", "feature_blocks",
-                   "target_winsor_q")
+                   "target_winsor_q", "panel_two_stage", "classification_two_stage")
 _available = {}
 _available_lock = threading.Lock()
 
