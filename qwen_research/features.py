@@ -92,8 +92,12 @@ def detect_time_column(frame: pd.DataFrame) -> Optional[str]:
     return None
 
 
-def _round_significant(values: pd.Series, digits: int = 3) -> pd.Series:
-    """Round to `digits` significant digits so identical sources match exactly."""
+def _round_significant(values: pd.Series, digits: int = 5) -> pd.Series:
+    """Round to `digits` significant digits so identical sources match exactly.
+
+    The default moved from 3 to 5: three digits glued distinct buildings
+    (1952 -> 1950, 165983 -> 166000) and destroyed the entity key.
+    """
     numeric = pd.to_numeric(values, errors="coerce")
     magnitude = np.floor(np.log10(np.abs(numeric).clip(lower=1e-12)))
     # Guard both overflow directions for extreme/inf values before the power.
@@ -102,9 +106,85 @@ def _round_significant(values: pd.Series, digits: int = 3) -> pd.Series:
     return (numeric * factor).round() / factor
 
 
+def _positive_anomalies_to_nan(values: pd.Series) -> pd.Series:
+    """Zeros in an otherwise strictly positive column are sentinel defects
+    (broken sensors, missing years), not real key values."""
+    numeric = pd.to_numeric(values, errors="coerce")
+    nonzero = numeric.dropna()
+    nonzero = nonzero[nonzero != 0]
+    if len(nonzero) and bool((nonzero > 0).all()):
+        numeric = numeric.mask(numeric == 0)
+    return numeric
+
+
+def _key_column_values(values: pd.Series) -> pd.Series:
+    """Key-safe form of a numeric column: exact integers stay exact
+    (1952 never becomes 1950), fractions keep 5 significant digits."""
+    numeric = pd.to_numeric(values, errors="coerce")
+    finite = numeric.dropna()
+    if finite.empty:
+        return numeric.astype(str)
+    integral = np.isclose(finite % 1, 0, atol=1e-9)
+    if float(integral.mean()) >= 0.98:
+        return numeric.round().astype("Int64").astype(str)
+    return _round_significant(numeric).astype(str)
+
+
+def _heal_key_columns(combined: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
+    """Leave-One-Column-Out key healing over the pooled train+test frame.
+
+    A missing key value is restored only when rows sharing every other key
+    column carry exactly one unique non-empty value. Never touches targets.
+    """
+    healed = combined.loc[:, list(columns)].copy()
+    order = sorted(columns, key=lambda name: int(healed[name].isna().sum()))
+    for _ in range(2):  # a second pass heals chains unlocked by the first
+        for name in order:
+            missing = healed[name].isna() | (healed[name].astype(str) == "<NA>")
+            if not missing.any():
+                continue
+            others = [column for column in columns if column != name]
+            if not others:
+                continue
+            others_complete = ~healed[others].isna().any(axis=1)
+            # Rows with further key gaps cannot be anchored unambiguously;
+            # healing them would create phantom groups of unrelated entities.
+            target = missing & others_complete
+            if not target.any():
+                continue
+            present = healed.loc[~healed[name].isna(), others].astype(str)
+            present_group = present.agg("|".join, axis=1)
+            present_values = healed.loc[~healed[name].isna(), name]
+            unique_counts = present_values.groupby(present_group).nunique(dropna=True)
+            fillable = unique_counts[unique_counts == 1].index
+            single_values = present_values.groupby(present_group).first().reindex(fillable)
+            missing_group = healed.loc[target, others].astype(str).agg("|".join, axis=1)
+            healed.loc[target, name] = missing_group.map(single_values)
+    return healed
+
+
+def _empirical_bayes_m(group_counts: pd.Series, group_vars: pd.Series,
+                       group_means: pd.Series) -> float:
+    """Smoothing strength from the data: m = sigma2_within / sigma2_between.
+
+    A fixed m=10 suppressed 67-91% of a short entity history; the ratio of
+    within-group to between-group variance keeps strong entities sharp and
+    noisy ones anchored to their parent.
+    """
+    multi = group_counts[group_counts >= 2]
+    within = float(np.average(group_vars.reindex(multi.index).fillna(0.0),
+                              weights=multi) ) if len(multi) else 0.0
+    if len(group_means) < 2:
+        return 10.0
+    between = float(group_means.var(ddof=1))
+    between = max(between - within / max(float(group_counts.mean()), 1.0), 1e-9)
+    within = max(within, 1e-9)
+    return float(np.clip(within / between, 0.01, 100.0))
+
+
 def _entity_key(frame: pd.DataFrame, time_column: Optional[str],
                 extra_numeric: Sequence[str] = ()) -> pd.Series:
-    """Composite key over categorical columns plus stable rounded numerics."""
+    """Composite key over categorical columns plus entity-safe numerics."""
     parts = []
     categorical = [name for name in frame.columns
                    if not pd.api.types.is_numeric_dtype(frame[name])
@@ -114,7 +194,7 @@ def _entity_key(frame: pd.DataFrame, time_column: Optional[str],
     for name in extra_numeric:
         if name == time_column:
             continue
-        parts.append(_round_significant(frame[name]).astype(str))
+        parts.append(_key_column_values(_positive_anomalies_to_nan(frame[name])))
     if not parts:
         return pd.Series(index=frame.index, dtype=str)
     return parts[0].str.cat(parts[1:], sep="|")
@@ -321,61 +401,193 @@ def build_feature_frame(train: pd.DataFrame, test: pd.DataFrame, y: pd.Series,
                 counts = grouped.size()
                 result: Dict[str, Dict] = {
                     "entity__dev_count": counts.to_dict()}
-                if is_classification:
-                    for label in classes:
-                        rate = grouped.apply(
-                            lambda values, label=label: float((values == label).sum()))
-                        prior = float((targets.iloc[positions] == label).mean())
-                        smoothed = (rate + _SMOOTHING * prior) / (counts + _SMOOTHING)
-                        result[f"entity__rate_{label}"] = smoothed.to_dict()
-                else:
-                    prior = float(targets.iloc[positions].mean())
-                    means = grouped.mean()
-                    smoothed = (means * counts + _SMOOTHING * prior) / (counts + _SMOOTHING)
-                    result["entity__oof_target_mean"] = smoothed.to_dict()
-                    # Within-entity dispersion: volatile consumers behave
-                    # differently from stable ones at the same mean level.
-                    stds = grouped.std()
-                    global_std = float(targets.iloc[positions].std())
-                    result["entity__oof_target_std"] = stds.fillna(
-                        global_std).to_dict()
+                for label in classes or ():
+                    rate = grouped.apply(
+                        lambda values, label=label: float((values == label).sum()))
+                    prior = float((targets.iloc[positions] == label).mean())
+                    smoothed = (rate + _SMOOTHING * prior) / (counts + _SMOOTHING)
+                    result[f"entity__rate_{label}"] = smoothed.to_dict()
                 return result
 
-            per_fold: List[Tuple[np.ndarray, Dict[str, Dict]]] = []
-            for fold in folds:
-                inside = fold[fold < row_count]
-                outside = np.setdiff1d(dev_positions, inside)
-                if not len(inside) or not len(outside):
-                    continue
-                stats = entity_statistics(outside)
-                keys = key_train.iloc[inside]
-                per_fold.append((inside, {
-                    name: keys.map(mapping).astype("float64").to_numpy()
-                    for name, mapping in stats.items()}))
-            columns = _oof_assignment(per_fold, row_count)
-            full_stats = entity_statistics(dev_positions)
-            # Entities entirely inside one fold have no out-of-fold view; their
-            # train rows get the global prior (never their own target values).
             if is_classification:
-                priors = {f"entity__rate_{label}": float((targets.iloc[dev_positions] == label).mean())
+                per_fold: List[Tuple[np.ndarray, Dict[str, Dict]]] = []
+                for fold in folds:
+                    inside = fold[fold < row_count]
+                    outside = np.setdiff1d(dev_positions, inside)
+                    if not len(inside) or not len(outside):
+                        continue
+                    stats = entity_statistics(outside)
+                    keys = key_train.iloc[inside]
+                    per_fold.append((inside, {
+                        name: keys.map(mapping).astype("float64").to_numpy()
+                        for name, mapping in stats.items()}))
+                columns = _oof_assignment(per_fold, row_count)
+                full_stats = entity_statistics(dev_positions)
+                # Entities entirely inside one fold have no out-of-fold view; their
+                # train rows get the global prior (never their own target values).
+                priors = {f"entity__rate_{label}":
+                          float((targets.iloc[dev_positions] == label).mean())
                           for label in (classes or [])}
+                priors["entity__dev_count"] = 0.0
+                # Test rows use all development rows (no own-fold issue).
+                for name, mapping in full_stats.items():
+                    test_values = key_test.map(mapping).astype("float64").to_numpy()
+                    if not np.isfinite(test_values).all():
+                        test_values = np.where(np.isfinite(test_values), test_values,
+                                               priors.get(name, 0.0))
+                    train_column = columns.get(name)
+                    if train_column is None:
+                        continue
+                    missing = ~np.isfinite(train_column)
+                    if missing.any():
+                        train_column[missing] = priors.get(name, 0.0)
+                    track(name, train_column, test_values)
             else:
-                priors = {"entity__oof_target_mean": float(targets.iloc[dev_positions].mean()),
-                          "entity__oof_target_std": float(targets.iloc[dev_positions].std())}
-            priors["entity__dev_count"] = 0.0
-            # Test rows use all development rows (no own-fold issue).
-            for name, mapping in full_stats.items():
-                test_values = key_test.map(mapping).astype("float64").to_numpy()
-                if not np.isfinite(test_values).all():
-                    test_values = np.where(np.isfinite(test_values), test_values,
-                                           priors.get(name, 0.0))
-                train_column = columns.get(name)
-                if train_column is None:
-                    continue
-                missing = ~np.isfinite(train_column)
-                if missing.any():
-                    train_column[missing] = priors.get(name, 0.0)
-                track(name, train_column, test_values)
+                # Regression panel: hierarchical Empirical-Bayes target prior
+                # over the coarse->exact key chain plus temporal lag features.
+                # The smoothing weight is measured from the data (m = s2w/s2b);
+                # a fixed m=10 suppressed 67-91% of a short entity history.
+                level_keys_train = [_entity_key(x, time_column, stable[:depth])
+                                    for depth in range(len(stable) + 1)]
+                times_train = pd.to_numeric(x[time_column], errors="coerce").astype(float)
+                times_test = pd.to_numeric(xt[time_column], errors="coerce").astype(float)
+
+                def regression_panel(history: np.ndarray, query_keys: pd.Series,
+                                     query_times: pd.Series) -> Dict[str, np.ndarray]:
+                    prior = float(targets.iloc[history].mean())
+                    global_std = float(targets.iloc[history].std())
+                    hist_keys = level_keys_train[-1].iloc[history]
+                    hist_y = targets.iloc[history]
+
+                    def cascade(resolve, initial: float) -> pd.Series:
+                        """Coarse->exact Empirical-Bayes chain over the nested
+                        key levels; a level with no history inherits its parent
+                        estimate instead of the global mean. Returns the final
+                        per-key mapping at the deepest level."""
+                        parent_rows = np.full(len(history), initial, dtype="float64")
+                        mapping = None
+                        for keys in level_keys_train:
+                            row_keys = keys.iloc[history].to_numpy()
+                            grouped = hist_y.groupby(row_keys)
+                            counts = grouped.size()
+                            values = resolve(grouped)
+                            base_rows = pd.Series(parent_rows, index=row_keys)
+                            base_g = base_rows.groupby(base_rows.index).mean()
+                            values = values.fillna(base_g)
+                            est = (values * counts + m_eb * base_g) / (counts + m_eb)
+                            est = est.where(counts > 0, base_g)
+                            mapping = est
+                            parent_rows = est.reindex(row_keys).to_numpy()
+                        return mapping
+
+                    mean_map = cascade(lambda grouped: grouped.mean(), prior)
+                    std_map = cascade(lambda grouped: grouped.std(ddof=1), global_std)
+                    count_map = hist_y.groupby(hist_keys.to_numpy()).size()
+
+                    # Temporal lags from the fold-excluded history: last target
+                    # at or before the query time, gap to it, and robust shape
+                    # statistics over the entity's whole excluded history.
+                    hist_frame = pd.DataFrame({
+                        "key": hist_keys.to_numpy(), "t": times_train.iloc[history].to_numpy(),
+                        "y": hist_y.to_numpy()}).dropna(subset=["t"])
+                    ordered = hist_frame.sort_values(["key", "t"])
+                    shape = ordered.groupby("key").agg(
+                        first_y=("y", "first"), last_y=("y", "last"),
+                        first_t=("t", "first"), last_t=("t", "last"),
+                        min_y=("y", "min"), max_y=("y", "max"),
+                        med_y=("y", "median"))
+                    per_time = (ordered.groupby(["key", "t"], as_index=False)["y"]
+                                .mean())
+                    per_time["hist_t"] = per_time["t"]
+                    query_frame = pd.DataFrame({
+                        "key": query_keys.to_numpy(),
+                        "t": query_times.to_numpy(),
+                        "pos": np.arange(len(query_keys))}).dropna(subset=["t"])
+                    merged = pd.merge_asof(
+                        query_frame.sort_values("t"), per_time.sort_values("t"),
+                        on="t", by="key", direction="backward").sort_values("pos")
+                    full_index = pd.RangeIndex(len(query_keys))
+                    last_target = (merged.set_index("pos")["y"]
+                                   .reindex(full_index).to_numpy(dtype="float64"))
+                    gap = (query_frame.set_index("pos")["t"]
+                           - merged.set_index("pos")["hist_t"]).reindex(
+                               full_index).to_numpy(dtype="float64")
+                    rows = query_keys.map(shape["last_y"]).astype("float64")
+                    first_y = query_keys.map(shape["first_y"]).astype("float64")
+                    span = (query_keys.map(shape["last_t"]).astype("float64")
+                            - query_keys.map(shape["first_t"]).astype("float64"))
+                    trend = ((rows - first_y) / span.clip(lower=1.0)).fillna(0.0).to_numpy()
+                    prior_fill = np.full(len(query_keys), prior, dtype="float64")
+
+                    def mapped(series: pd.Series) -> np.ndarray:
+                        return query_keys.map(series).astype("float64").to_numpy()
+
+                    result = {
+                        "entity__oof_target_mean": mapped(mean_map),
+                        "entity__oof_target_std": mapped(std_map),
+                        "entity__dev_count": mapped(count_map),
+                        "entity__last_target": np.where(np.isfinite(last_target),
+                                                        last_target, prior_fill),
+                        "entity__time_gap": gap,
+                        "entity__trend": trend,
+                        "entity__min_target": mapped(shape["min_y"]),
+                        "entity__max_target": mapped(shape["max_y"]),
+                        "entity__median_target": mapped(shape["med_y"]),
+                    }
+                    # Unseen entities inherit the global prior; count 0.
+                    for name in ("entity__oof_target_mean", "entity__last_target",
+                                 "entity__min_target", "entity__max_target",
+                                 "entity__median_target"):
+                        values = result[name]
+                        values[~np.isfinite(values)] = prior
+                    std_values = result["entity__oof_target_std"]
+                    std_values[~np.isfinite(std_values)] = global_std
+                    counts_values = result["entity__dev_count"]
+                    counts_values[~np.isfinite(counts_values)] = 0.0
+                    result["entity__time_gap"][~np.isfinite(result["entity__time_gap"])] = 0.0
+                    return result
+
+                key_full = _entity_key(x, time_column, stable)
+                # The smoothing weight comes from the full development pool.
+                grouped_dev = targets.iloc[dev_positions].groupby(
+                    level_keys_train[-1].iloc[dev_positions].to_numpy())
+                m_eb = _empirical_bayes_m(grouped_dev.size(), grouped_dev.var(ddof=1),
+                                          grouped_dev.mean())
+                info["panel_m_eb"] = round(float(m_eb), 4)
+                per_fold = []
+                for fold in folds:
+                    inside = fold[fold < row_count]
+                    outside = np.setdiff1d(dev_positions, inside)
+                    if not len(inside) or not len(outside):
+                        continue
+                    arrays = regression_panel(
+                        outside, key_full.iloc[inside], times_train.iloc[inside])
+                    per_fold.append((inside, arrays))
+                columns = _oof_assignment(per_fold, row_count)
+                test_arrays = regression_panel(
+                    dev_positions, key_test, times_test)
+                priors = {"entity__oof_target_mean":
+                          float(targets.iloc[dev_positions].mean()),
+                          "entity__oof_target_std":
+                          float(targets.iloc[dev_positions].std())}
+                priors["entity__dev_count"] = 0.0
+                for name, test_values in test_arrays.items():
+                    if not np.isfinite(test_values).all():
+                        test_values = np.where(np.isfinite(test_values), test_values,
+                                               priors.get(name, 0.0))
+                    train_column = columns.get(name)
+                    if train_column is None:
+                        continue
+                    missing = ~np.isfinite(train_column)
+                    if missing.any():
+                        train_column[missing] = np.where(
+                            name == "entity__oof_target_std",
+                            priors["entity__oof_target_std"],
+                            priors.get(name, 0.0))
+                    track(name, train_column, test_values)
+                info["panel_lag_columns"] = ["entity__last_target", "entity__time_gap",
+                                             "entity__trend", "entity__min_target",
+                                             "entity__max_target", "entity__median_target"]
             info["panel_activated"] = True
 
     group_columns: List[str] = []

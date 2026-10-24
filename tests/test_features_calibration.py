@@ -63,7 +63,7 @@ def _panel_fixture(buildings: int = 150, years: int = 8):
 
 class PanelStatisticsTests(unittest.TestCase):
     def test_entity_mean_excludes_the_rows_own_fold(self):
-        from qwen_research.features import _entity_key
+        from qwen_research.features import _empirical_bayes_m, _entity_key
         train, y, config = _panel_fixture()
         test = train.iloc[:5].copy().reset_index(drop=True)
         x, xt, info = build_feature_frame(train, test, y, config,
@@ -76,40 +76,124 @@ class PanelStatisticsTests(unittest.TestCase):
         self.assertGreaterEqual(info["panel_signature"], 0.9)
         mean = x["entity__oof_target_mean"]
         # Entities present outside the row's fold must match the manual
-        # out-of-fold computation exactly; entities wholly inside one fold
-        # must fall back to the global prior, never to their own targets.
+        # hierarchical Empirical-Bayes computation exactly; entities wholly
+        # inside one fold must fall back to the fold-excluded prior, never
+        # to their own targets.
         rows = np.asarray(config["oof_folds"]["rows"])
         folds = [np.asarray(fold) for fold in config["oof_folds"]["folds"]]
-        keys = _entity_key(train, "year_factor", info["panel_stable_numeric_columns"])
-        smoothing = 10.0
+        stable = info["panel_stable_numeric_columns"]
+        coarse = _entity_key(train, "year_factor", [])
+        exact = _entity_key(train, "year_factor", stable)
+        targets = y.astype(float)
+        dev = rows[rows < len(train)]
+        grouped = targets.iloc[dev].groupby(exact.iloc[dev].to_numpy())
+        m_eb = _empirical_bayes_m(grouped.size(), grouped.var(ddof=1),
+                                  grouped.mean())
+        self.assertGreaterEqual(m_eb, 0.01)
         covered = 0
         for fold in folds:
             inside = fold[fold < len(train)]
-            outside = np.setdiff1d(rows[rows < len(train)], inside)
-            subset_keys = keys.iloc[outside]
-            targets = y.iloc[outside]
-            counts = subset_keys.value_counts()
-            prior = float(targets.mean())
-            smoothed = {}
-            for key in counts.index:
-                member = targets[subset_keys == key]
-                smoothed[key] = (member.sum() + smoothing * prior) / (len(member) + smoothing)
-            expected = keys.iloc[inside].map(smoothed)
+            outside = np.setdiff1d(dev, inside)
+            prior = float(targets.iloc[outside].mean())
+            coarse_out = coarse.iloc[outside].to_numpy()
+            exact_out = exact.iloc[outside].to_numpy()
+            coarse_groups = targets.iloc[outside].groupby(coarse_out)
+            coarse_est = (coarse_groups.mean() * coarse_groups.size()
+                          + m_eb * prior) / (coarse_groups.size() + m_eb)
+            expected = {}
+            for key, member in targets.iloc[outside].groupby(exact_out):
+                coarse_key = coarse_out[exact_out == key][0]
+                base = float(coarse_est.loc[coarse_key])
+                expected[key] = (member.sum() + m_eb * base) / (len(member) + m_eb)
+            expected = exact.iloc[inside].map(expected)
             has_statistic = expected.notna().to_numpy()
             np.testing.assert_allclose(mean.to_numpy()[inside][has_statistic],
                                        expected.to_numpy()[has_statistic], rtol=1e-6)
             covered += int(has_statistic.sum())
-            # Rows without an out-of-fold view carry the global prior, which
-            # must differ from their own entity mean (leak guard).
+            # Rows without an out-of-fold view carry the fold-excluded prior,
+            # which must differ from their own entity mean (leak guard).
             uncovered = ~has_statistic
             if uncovered.any():
-                global_prior = float(y.mean())
                 values = mean.to_numpy()[inside][uncovered]
                 # Exact prior equality proves no entity-specific target
                 # leaked into rows without an out-of-fold view (entities in
-                # this fold average far from the global prior).
-                np.testing.assert_allclose(values, global_prior, rtol=1e-5)
+                # this fold average far from the pooled prior).
+                np.testing.assert_allclose(values, prior, rtol=1e-5)
         self.assertGreater(covered, 0)
+
+    def test_lags_exclude_the_rows_own_fold(self):
+        from qwen_research.features import _entity_key
+        train, y, config = _panel_fixture()
+        test = train.iloc[:5].copy().reset_index(drop=True)
+        x, xt, info = build_feature_frame(train, test, y, config,
+                                          ["panel_target_stats"])
+        self.assertIn("entity__last_target", x.columns)
+        stable = info["panel_stable_numeric_columns"]
+        exact = _entity_key(train, "year_factor", stable)
+        rows = np.asarray(config["oof_folds"]["rows"])
+        folds = [np.asarray(fold) for fold in config["oof_folds"]["folds"]]
+        times = train["year_factor"].astype(float)
+        covered = 0
+        for fold in folds:
+            inside = fold[fold < len(train)]
+            outside = np.setdiff1d(rows[rows < len(train)], inside)
+            hist_t = times.iloc[outside]
+            hist_y = y.astype(float).iloc[outside]
+            hist_key = exact.iloc[outside]
+            prior = float(hist_y.mean())
+            for position in inside[:20]:
+                same_entity = hist_key == exact.iloc[position]
+                earlier = same_entity & (hist_t <= times.iloc[position])
+                if earlier.any():
+                    # The latest strictly-outside observation at or before
+                    # this row's time; own fold rows must never appear.
+                    latest = hist_t[earlier].max()
+                    expected = float(hist_y[earlier & (hist_t == latest)].iloc[0])
+                    self.assertAlmostEqual(float(x["entity__last_target"].iloc[position]),
+                                           expected, places=5)
+                    covered += 1
+                else:
+                    # No earlier out-of-fold history: the fold prior fills in,
+                    # never the row's own fold targets (leak guard).
+                    self.assertAlmostEqual(float(x["entity__last_target"].iloc[position]),
+                                           prior, places=5)
+        self.assertGreater(covered, 0)
+
+    def test_exact_integer_keys_and_zero_anomalies(self):
+        from qwen_research.features import (_key_column_values,
+                                            _positive_anomalies_to_nan)
+        integral = pd.Series([1952.0, 1950.0, 165983.0, np.nan])
+        np.testing.assert_array_equal(
+            _key_column_values(integral).to_numpy()[:3],
+            np.array(["1952", "1950", "165983"]))
+        # Three-digit rounding used to glue 1952 and 1950; fractions keep
+        # five significant digits now.
+        fractional = pd.Series([12.345678, 12.346501])
+        self.assertNotEqual(_key_column_values(fractional).iloc[0],
+                            _key_column_values(fractional).iloc[1])
+        positives = pd.Series([1900.0, 1952.0, 0.0, 1987.0])
+        self.assertTrue(np.isnan(_positive_anomalies_to_nan(positives).iloc[2]))
+        signed = pd.Series([-5.0, 0.0, 3.0])
+        self.assertEqual(_positive_anomalies_to_nan(signed).iloc[1], 0.0)
+
+    def test_key_healing_fills_only_unambiguous_gaps(self):
+        from qwen_research.features import _heal_key_columns
+        combined = pd.DataFrame({
+            "facility_type": ["A", "A", "A", "B", "B", "B"],
+            "year_built": [1952.0, 1952.0, np.nan, 1970.0, np.nan, np.nan],
+            "floor_area": [100.0, 100.0, 100.0, 200.0, np.nan, 999.0],
+        })
+        healed = _heal_key_columns(combined,
+                                   ["facility_type", "year_built", "floor_area"])
+        # Row 2: facility A carries exactly one year -> healed.
+        self.assertEqual(float(healed["year_built"].iloc[2]), 1952.0)
+        # Rows 4-5: their floor areas disagree (200 vs 999), so the year is
+        # ambiguous; and their own key gaps block unambiguous anchoring.
+        self.assertTrue(np.isnan(healed["year_built"].iloc[4]))
+        self.assertTrue(np.isnan(healed["year_built"].iloc[5]))
+        self.assertTrue(np.isnan(healed["floor_area"].iloc[4]))
+        # Row 5 was never missing a floor value.
+        self.assertEqual(float(healed["floor_area"].iloc[5]), 999.0)
 
     def test_blocks_without_triggers_change_nothing(self):
         rng = np.random.default_rng(5)
