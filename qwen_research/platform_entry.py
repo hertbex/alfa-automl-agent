@@ -97,7 +97,7 @@ def discover_task(task_path):
     return spec
 
 
-def run_task(task_file, seconds, experiments):
+def run_task(task_file, seconds, experiments, panel_research_v2=False):
     from .openmp import ensure_openmp_runtime
     ensure_openmp_runtime(Path(__file__).resolve().parent)
     from .train import main as train
@@ -131,12 +131,12 @@ def run_task(task_file, seconds, experiments):
         '--max-experiments',str(experiments),'--threads','8',
         '--output',str(workspace/'runs'),'--task-description',str(path),
         '--published-output',str(root/'submission.csv'),'--skip-audit',
-        '--adaptive-baseline'])
+        '--adaptive-baseline'] + (['--panel-research-v2'] if panel_research_v2 else []))
     if code:
         raise RuntimeError('No successful trained model')
 
 
-def main(argv=None, *, default_seconds=10740, default_experiments=20):
+def main(argv=None, *, default_seconds=10740, default_experiments=20, default_panel_research_v2=False):
     for name in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS'):
         os.environ[name]='8'
     parser = argparse.ArgumentParser(description=__doc__)
@@ -144,6 +144,7 @@ def main(argv=None, *, default_seconds=10740, default_experiments=20):
     parser.add_argument('--seconds', type=float, default=default_seconds)
     parser.add_argument('--max-experiments', type=int, default=default_experiments)
     parser.add_argument('--inspect-only', action='store_true')
+    parser.add_argument('--panel-research-v2', action='store_true', default=default_panel_research_v2)
     args = parser.parse_args(argv)
     if not 150 <= args.seconds <= 10740 or not 1 <= args.max_experiments <= 30:
         parser.error('Use 150..10740 seconds and 1..30 experiments')
@@ -157,7 +158,7 @@ def main(argv=None, *, default_seconds=10740, default_experiments=20):
         stale.mkdir(parents=True,exist_ok=True)
         output.replace(stale/(str(time.time_ns())+'.csv'))
     process = multiprocessing.get_context('spawn').Process(target=run_task,
-        args=(str(task),args.seconds,args.max_experiments))
+        args=(str(task),args.seconds,args.max_experiments,args.panel_research_v2))
     started=time.monotonic()
     process.start()
     try:

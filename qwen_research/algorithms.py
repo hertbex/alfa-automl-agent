@@ -29,7 +29,9 @@ _OPTIONS = {
                         "bounds": (0.9, 1.0)},
     "feature_blocks": {"task_types": ("regression", "classification"),
                        "items": ("symmetric_pairs", "panel_target_stats",
-                                 "group_numeric_stats", "missing_group_stats")},
+                                 "group_numeric_stats", "missing_group_stats",
+                                 "panel_keys_v2", "panel_bayes_v2", "panel_lags_v2", "classification_v2",
+                  "duplicate_multiplicity", "symmetric_pairs_v2", "quasi_frequency")},
 }
 
 # iterations_key fixes the number of rounds/epochs when refitting on the full

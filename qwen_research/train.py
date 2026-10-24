@@ -85,6 +85,7 @@ def main(argv=None):
     parser.add_argument("--published-output", type=Path)
     parser.add_argument("--skip-audit", action="store_true")
     parser.add_argument("--adaptive-baseline", action="store_true")
+    parser.add_argument("--panel-research-v2", action="store_true", help="Opt-in measured forecast-period panel policy")
     args = parser.parse_args(argv)
     if (not math.isfinite(args.seconds) or not 120 <= args.seconds <= 10800
             or not 1 <= args.max_experiments <= 30 or not 1 <= args.threads <= 8
@@ -121,7 +122,7 @@ def main(argv=None):
     config_path = run / "data-config.json"
     print("REAL RUN", run, flush=True)
     config = prepare_data(args.data, args.target, args.task_type, config_path,
-        group_column=args.group_column, time_column=args.time_column)
+        group_column=args.group_column, time_column=args.time_column, panel_research_v2=args.panel_research_v2)
     baseline_parameters = dict(DEFAULT_PARAMETERS)
     if args.adaptive_baseline and args.task_type == "classification" and metric == "Macro F1":
         counts = config["feature_summary"]["target_summary_development_only"]["class_counts"]

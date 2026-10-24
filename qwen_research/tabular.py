@@ -131,7 +131,7 @@ def load_frames(config):
 
 
 def prepare_data(data_directory, target, task_type, destination, *, seed=42,
-                 audit_fraction=0.15, group_column=None, time_column=None):
+                 audit_fraction=0.15, group_column=None, time_column=None, panel_research_v2=False):
     import numpy as np
     import pandas as pd
     from sklearn.model_selection import GroupShuffleSplit, train_test_split
@@ -142,13 +142,30 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
     config = {"data_directory": str(Path(data_directory).resolve()), "target": target,
               "task_type": task_type, "seed": seed,
               "exclude_features": [c for c in (group_column, time_column) if c]}
-    train, sample, x, _, y, cat = load_frames(config)
+    train, sample, x, test_x, y, cat = load_frames(config)
     # A class rarer than three rows cannot survive the fit/valid/audit split;
     # fail loudly instead of silently dropping classes.
     if task_type == 'classification' and y.value_counts().min() < 3:
         raise DataError('Rare class has fewer than 3 rows: cannot preserve every class across fit/validation/audit; no classes are dropped')
     index = np.arange(len(train))
-    if time_column:
+    forecast_column = None
+    if panel_research_v2 and task_type == "regression" and not group_column and not time_column:
+        from .features import detect_time_column
+        detected = detect_time_column(x)
+        if detected is not None and x[detected].notna().all() and test_x[detected].notna().all():
+            periods = np.sort(x[detected].unique())
+            if len(periods) >= 4 and test_x[detected].min() > periods[-1]:
+                forecast_column = detected
+    if forecast_column:
+        period = x[forecast_column]
+        fit = np.flatnonzero((period < periods[-2]).to_numpy())
+        valid = np.flatnonzero((period == periods[-2]).to_numpy())
+        audit = np.flatnonzero((period == periods[-1]).to_numpy())
+        strategy = "forecast_period_holdout"
+        fold_groups, fold_order = None, period.to_numpy()
+        config["panel_research_v2"] = True
+        config["forecast_period_column"] = forecast_column
+    elif time_column:
         if time_column not in train:
             raise DataError("Unknown time column")
         dates = pd.to_datetime(train[time_column], errors="raise", utc=True)
@@ -247,6 +264,7 @@ def build_oof_folds(task_type, development_indices, labels, *, groups=None, orde
         return None, "development split is too small for fold validation"
     k = max(2, min(int(k_max), len(dev) // 2))
     folds = None
+    train_folds = None
     scheme = ""
     try:
         if order is not None:
@@ -255,8 +273,15 @@ def build_oof_folds(task_type, development_indices, labels, *, groups=None, orde
             k = min(k, len(ordered) - 2)
             if k < 2:
                 return None, "temporal development split is too small for fold validation"
-            folds = [ordered[test].tolist()
-                     for _, test in TimeSeriesSplit(n_splits=k).split(ordered)]
+            periods = np.unique(np.asarray(order)[ordered])
+            if len(periods) < 3:
+                return None, "temporal OOF needs at least three distinct periods"
+            k = min(k, len(periods)-1)
+            pairs = list(TimeSeriesSplit(n_splits=k).split(periods))
+            folds = [ordered[np.isin(np.asarray(order)[ordered], periods[va])].tolist()
+                     for tr, va in pairs]
+            train_folds = [ordered[np.isin(np.asarray(order)[ordered], periods[tr])].tolist()
+                           for tr, va in pairs]
             scheme = "chronological"
         elif groups is not None:
             from sklearn.model_selection import GroupKFold
@@ -289,7 +314,8 @@ def build_oof_folds(task_type, development_indices, labels, *, groups=None, orde
     except ValueError as exc:
         return None, f"fold construction failed: {exc}"
     rows = sorted(row for fold in folds for row in fold)
-    return {"scheme": scheme, "n_splits": len(folds), "folds": folds, "rows": rows}, ""
+    return {"scheme": scheme, "n_splits": len(folds), "folds": folds, "rows": rows,
+            "train_folds": train_folds}, ""
 
 
 def _worker(config_path, directory, algorithm, parameters, threads, mode="research",
@@ -326,6 +352,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 raise DataError("Reserved generated feature name already exists")
             x["__automl_missing_count"] = x.isna().sum(axis=1)
             xt["__automl_missing_count"] = xt.isna().sum(axis=1)
+        raw_feature_x, raw_feature_xt = x.copy(), xt.copy()
         feature_info = {"requested_blocks": list(feature_blocks), "added_columns": 0}
         if feature_blocks:
             from .features import build_feature_frame
@@ -452,6 +479,10 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         diagnostics["full_refit_performed"] = mode == "research" and improved
         refit_parameters = None
         if mode == "research" and improved:
+            if config.get("panel_research_v2") and feature_blocks:
+                from .features import build_feature_frame
+                refit_config = dict(config, feature_statistics_indices=list(range(len(y))))
+                x, xt, _ = build_feature_frame(raw_feature_x, raw_feature_xt, y, refit_config, feature_blocks)
             atomic_json(directory / "progress.json", {"stage": "refitting_full_train", "validation_score": score,
                                                       "elapsed_s": time.monotonic() - started})
             test_prediction = None
@@ -576,7 +607,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes,
                                 needs_probabilities, optimize_macro_f1, x, xt, y, labels, cat,
                                 threads, log_target, oof_parameters, artifacts, diagnostics,
-                                class_weight_power=class_weight_power)
+                                class_weight_power=class_weight_power,
+                                raw_features=(raw_feature_x, raw_feature_xt), feature_blocks=feature_blocks)
             atomic_json(directory / "worker-result.json", {"status": "succeeded", "score": score,
                 "duration_s": time.monotonic() - started, "diagnostics": diagnostics,
                 "artifacts": artifacts, "evaluation": "development_validation"})
@@ -590,7 +622,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
 def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes,
                         needs_probabilities, optimize_macro_f1, x, xt, y, labels, cat,
                         threads, log_target, fold_parameters, artifacts, diagnostics,
-                        class_weight_power=0.0):
+                        class_weight_power=0.0, raw_features=None, feature_blocks=()):
     """Train the fixed OOF folds once for a champion experiment; never fatal.
 
     Each fold model sees only its own training rows, and its out-of-fold
@@ -627,8 +659,16 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
             if not fold_positions:
                 raise DataError("A fixed OOF fold is empty")
             fold_ids[fold_positions] = index
-            fit_rows = rows[sorted(set(range(len(rows))) - set(fold_positions))]
+            fit_rows = (np.asarray(info["train_folds"][index], dtype=int)
+                        if info.get("train_folds") is not None else
+                        rows[sorted(set(range(len(rows))) - set(fold_positions))])
             eval_rows = rows[fold_positions]
+            fold_x, fold_xt = x, xt
+            if raw_features is not None and (config.get("panel_research_v2") or set(feature_blocks) & {"panel_keys_v2", "panel_bayes_v2", "panel_lags_v2"}):
+                from .features import build_feature_frame
+                fold_config = dict(config, feature_statistics_indices=fit_rows.tolist())
+                fold_x, fold_xt, _ = build_feature_frame(raw_features[0], raw_features[1], y,
+                                                        fold_config, feature_blocks)
             fold_weights = None
             if class_weight_power > 0.0 and kind == "classification":
                 from .algorithms import power_class_weights
@@ -636,35 +676,35 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
             if algorithm == CATBOOST_ALGORITHM:
                 fold_model = constructor(**dict(parameters))
                 fold_kwargs = {"sample_weight": fold_weights} if fold_weights is not None else {}
-                fold_model.fit(x.iloc[fit_rows], labels.iloc[fit_rows], cat_features=cat,
+                fold_model.fit(fold_x.iloc[fit_rows], labels.iloc[fit_rows], cat_features=cat,
                                **fold_kwargs)
                 if kind == "classification":
                     matrix = align_probability_matrix(
-                        np.asarray(fold_model.predict_proba(x.iloc[eval_rows]), dtype="float64"),
+                        np.asarray(fold_model.predict_proba(fold_x.iloc[eval_rows]), dtype="float64"),
                         [str(value) for value in fold_model.classes_], classes)
                     test_matrix = align_probability_matrix(
-                        np.asarray(fold_model.predict_proba(xt), dtype="float64"),
+                        np.asarray(fold_model.predict_proba(fold_xt), dtype="float64"),
                         [str(value) for value in fold_model.classes_], classes)
                 else:
-                    matrix = fold_model.predict(x.iloc[eval_rows]).reshape(-1).astype("float64")
-                    test_matrix = fold_model.predict(xt).reshape(-1).astype("float64")
+                    matrix = fold_model.predict(fold_x.iloc[eval_rows]).reshape(-1).astype("float64")
+                    test_matrix = fold_model.predict(fold_xt).reshape(-1).astype("float64")
             else:
                 prep_fold, model_fold, _ = prepare_and_fit(
-                    algorithm, kind, dict(parameters), x.iloc[fit_rows], labels.iloc[fit_rows],
-                    None, None, x, xt, cat, threads=threads, seed=config["seed"],
+                    algorithm, kind, dict(parameters), fold_x.iloc[fit_rows], labels.iloc[fit_rows],
+                    None, None, fold_x, fold_xt, cat, threads=threads, seed=config["seed"],
                     optimize_macro_f1=optimize_macro_f1, sample_weight=fold_weights)
                 if kind == "classification":
                     matrix, model_classes = predict_proba_family(
-                        algorithm, kind, model_fold, prep_fold.transform(x.iloc[eval_rows]))
+                        algorithm, kind, model_fold, prep_fold.transform(fold_x.iloc[eval_rows]))
                     matrix = align_probability_matrix(matrix, model_classes, classes)
                     test_matrix, test_classes = predict_proba_family(
-                        algorithm, kind, model_fold, prep_fold.transform(xt))
+                        algorithm, kind, model_fold, prep_fold.transform(fold_xt))
                     test_matrix = align_probability_matrix(test_matrix, test_classes, classes)
                 else:
                     matrix = predict_family(algorithm, kind, model_fold,
-                                            prep_fold.transform(x.iloc[eval_rows])).reshape(-1)
+                                            prep_fold.transform(fold_x.iloc[eval_rows])).reshape(-1)
                     test_matrix = predict_family(algorithm, kind, model_fold,
-                                                 prep_fold.transform(xt)).reshape(-1)
+                                                 prep_fold.transform(fold_xt)).reshape(-1)
             if kind == "regression" and log_target:
                 matrix = np.expm1(matrix)
                 test_matrix = np.expm1(test_matrix)

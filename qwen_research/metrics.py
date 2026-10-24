@@ -258,7 +258,7 @@ def final_prediction_values(name, classes, *, regression_values=None, probabilit
         if not np.isfinite(values).all():
             raise MetricError("Regression predictions contain NaN or infinite values")
         return values
-    order = [str(value) for value in classes or ()]
+    order = [str(value) for value in (() if classes is None else classes)]
     if len(order) < 2 or len(set(order)) != len(order):
         raise MetricError("Classification submissions need at least two unique classes")
     matrix = _probability_matrix(probabilities, int(np.asarray(probabilities).shape[0]), order)
@@ -325,7 +325,7 @@ def output_contract(sample_columns, test_columns, target, task_type, metric,
         return {"target": target, "id_columns": ids, "output_columns": outputs,
                 "prediction_kind": "number" if task_type == "regression" else "label",
                 "probability_columns": {}, "metric": metric}
-    labels = sorted(str(value) for value in classes or ())
+    labels = sorted(str(value) for value in (() if classes is None else classes))
     if len(labels) < 2:
         raise MetricError("Probability output needs at least two training classes")
     mapping: Dict[str, str] = {}
@@ -377,7 +377,7 @@ def fill_submission_columns(sample, contract, *, regression_values=None,
             raise MetricError("Regression predictions contain NaN or infinite values")
         sample[outputs[0]] = values
         return sample
-    order = [str(value) for value in classes or ()]
+    order = [str(value) for value in (() if classes is None else classes)]
     if len(order) < 2 or len(set(order)) != len(order):
         raise MetricError("Classification submissions need at least two unique classes")
     mapping = {str(column): str(label)

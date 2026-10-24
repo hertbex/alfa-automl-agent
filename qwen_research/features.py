@@ -28,7 +28,9 @@ import numpy as np
 import pandas as pd
 
 FEATURE_BLOCKS = ("symmetric_pairs", "panel_target_stats",
-                  "group_numeric_stats", "missing_group_stats")
+                  "group_numeric_stats", "missing_group_stats",
+                  "panel_keys_v2", "panel_bayes_v2", "panel_lags_v2", "classification_v2",
+                  "duplicate_multiplicity", "symmetric_pairs_v2", "quasi_frequency")
 
 _PAIR_PATTERNS = (
     (r"^s([a-z0-9_]+)$", r"d\1"),
@@ -55,7 +57,7 @@ _MAX_PANEL_CLASSES = 12
 _SMOOTHING = 10.0
 
 
-def detect_symmetric_pairs(columns: Sequence[str]) -> List[Tuple[str, str]]:
+def detect_symmetric_pairs(columns: Sequence[str], limit: int = _MAX_PAIRS) -> List[Tuple[str, str]]:
     """Name-shape detection of mirrored column pairs; no dataset constants."""
     available = set(columns)
     pairs: List[Tuple[str, str]] = []
@@ -70,7 +72,7 @@ def detect_symmetric_pairs(columns: Sequence[str]) -> List[Tuple[str, str]]:
                     pairs.append((column, partner))
                     visited.update((column, partner))
                     break
-    return pairs[:_MAX_PAIRS]
+    return pairs[:limit]
 
 
 def _numeric_columns(frame: pd.DataFrame) -> List[str]:
@@ -228,6 +230,45 @@ def build_feature_frame(train: pd.DataFrame, test: pd.DataFrame, y: pd.Series,
         xt[name] = np.asarray(test_values, dtype="float32")
         added.append(name)
 
+    if config.get("panel_research_v2") and "panel_target_stats" in blocks:
+        blocks = tuple(b for b in blocks if b != "panel_target_stats") + ("panel_bayes_v2",)
+    v2 = set(blocks) & {"panel_keys_v2", "panel_bayes_v2", "panel_lags_v2"}
+    if v2:
+        from .panel_history import add_panel_history
+        x, xt, panel_info = add_panel_history(x, xt, y, config,
+            adaptive=bool(v2 & {"panel_bayes_v2", "panel_lags_v2"}),
+            lags="panel_lags_v2" in v2)
+        info["panel_v2"] = panel_info
+        added.extend(panel_info.get("added_columns", []))
+        # The old panel implementation is retained only for controlled ablation.
+        blocks = tuple(b for b in blocks if b != "panel_target_stats")
+    if set(blocks) & {"classification_v2", "duplicate_multiplicity", "symmetric_pairs_v2", "quasi_frequency"} and config.get("task_type") == "classification":
+        # Target-free duplicate multiplicity, computed before generated features.
+        raw = pd.concat([train, test], ignore_index=True)
+        hashes = pd.util.hash_pandas_object(raw, index=False)
+        counts = hashes.map(hashes.value_counts()).to_numpy()
+        if ("classification_v2" in blocks or "duplicate_multiplicity" in blocks) and (counts > 1).mean() >= .01:
+            track("row__log_multiplicity", np.log1p(counts[:len(x)]), np.log1p(counts[len(x):]))
+        for left, right in (detect_symmetric_pairs(list(train), limit=24)
+                            if "classification_v2" in blocks or "symmetric_pairs_v2" in blocks else []):
+            a, b = pd.to_numeric(train[left], errors="coerce"), pd.to_numeric(train[right], errors="coerce")
+            at, bt = pd.to_numeric(test[left], errors="coerce"), pd.to_numeric(test[right], errors="coerce")
+            track(f"pair_v2__{left}__asym__{right}", (a-b)/(a.abs()+b.abs()+1e-6),
+                  (at-bt)/(at.abs()+bt.abs()+1e-6))
+            track(f"pair_v2__{left}__logdiff__{right}", np.sign(a)*np.log1p(a.abs())-np.sign(b)*np.log1p(b.abs()),
+                  np.sign(at)*np.log1p(at.abs())-np.sign(bt)*np.log1p(bt.abs()))
+        pool = config.get("feature_statistics_indices", config.get("train_indices", list(range(len(x)))))
+        quasi = [c for c in _numeric_columns(train) if 2 <= train[c].nunique() <= 40
+                 and np.allclose(train[c].dropna() % 1, 0)]
+        selected = _top_numerics_by_target(train.iloc[pool][quasi].reset_index(drop=True),
+                                          pd.Series(np.asarray(y)[pool]), 5)
+        if "classification_v2" not in blocks and "quasi_frequency" not in blocks:
+            selected = []
+        for c in selected:
+            freq = raw[c].value_counts(normalize=True, dropna=False)
+            track(f"quasi__{c}__frequency", train[c].map(freq), test[c].map(freq))
+        info["quasi_columns"] = selected
+
     if "symmetric_pairs" in blocks:
         pairs = detect_symmetric_pairs(list(x.columns))
         used_pairs = []
@@ -349,7 +390,9 @@ def build_feature_frame(train: pd.DataFrame, test: pd.DataFrame, y: pd.Series,
         candidates.sort(reverse=True)
         group_columns = [name for _, name in candidates[:_MAX_GROUP_CATS]]
         info["group_columns"] = group_columns
-        top_numerics = _top_numerics_by_target(x, y, _MAX_GROUP_NUMERICS)
+        pool = config.get("feature_statistics_indices", config.get("train_indices", list(range(len(x)))))
+        top_numerics = _top_numerics_by_target(x.iloc[pool].reset_index(drop=True),
+            pd.Series(np.asarray(y)[pool]), _MAX_GROUP_NUMERICS)
         for group in group_columns:
             combined_groups = pd.concat([x[group], xt[group]], ignore_index=True)
             for name in top_numerics:
