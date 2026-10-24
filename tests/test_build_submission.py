@@ -78,7 +78,7 @@ class SourceArchiveTests(unittest.TestCase):
             sandbox = Path(directory) / 'repo'
             shutil.copytree(ROOT, sandbox, ignore=shutil.ignore_patterns(
                 '.git', '__pycache__', '.pytest_cache', '.mypy_cache', '.venv', 'venv',
-                '.secrets', '.runs', '.automl', 'work', 'outputs', 'dist',
+                '.venv312', '.secrets', '.runs', '.automl', 'work', 'outputs', 'dist',
                 'preflight-report', '*.pyc', '*.log', '*.csv', '*.zip'))
             shutil.copy2(SCRIPT, sandbox / 'build_submission.sh')
             # Local junk that must never reach the archive.

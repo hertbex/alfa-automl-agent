@@ -11,3 +11,7 @@ psutil==6.1.1
 # real langgraph engine locally; mas_graph degrades to the bundled engine
 # when it is absent (offline containers without the package).
 langgraph==0.6.7
+# Dev/test-only: pytest.ini sets a per-test timeout (night D, 25.10) so
+# morning runs fail stalled tests instead of hanging. Not needed on the
+# platform (tests never run there).
+pytest-timeout==2.4.0

@@ -440,7 +440,10 @@ def build_feature_frame(train: pd.DataFrame, test: pd.DataFrame, y: pd.Series,
                         continue
                     missing = ~np.isfinite(train_column)
                     if missing.any():
-                        train_column[missing] = priors.get(name, 0.0)
+                        # np.where: the column may be a read-only zero-copy
+                        # view under the pandas copy-on-write policy.
+                        train_column = np.where(missing, priors.get(name, 0.0),
+                                                train_column)
                     track(name, train_column, test_values)
             else:
                 # Regression panel: hierarchical Empirical-Bayes target prior
@@ -535,16 +538,22 @@ def build_feature_frame(train: pd.DataFrame, test: pd.DataFrame, y: pd.Series,
                         "entity__median_target": mapped(shape["med_y"]),
                     }
                     # Unseen entities inherit the global prior; count 0.
+                    # np.where (not in-place assignment): pandas >=3 hands out
+                    # read-only zero-copy views from Series.to_numpy().
                     for name in ("entity__oof_target_mean", "entity__last_target",
                                  "entity__min_target", "entity__max_target",
                                  "entity__median_target"):
                         values = result[name]
-                        values[~np.isfinite(values)] = prior
-                    std_values = result["entity__oof_target_std"]
-                    std_values[~np.isfinite(std_values)] = global_std
-                    counts_values = result["entity__dev_count"]
-                    counts_values[~np.isfinite(counts_values)] = 0.0
-                    result["entity__time_gap"][~np.isfinite(result["entity__time_gap"])] = 0.0
+                        result[name] = np.where(np.isfinite(values), values, prior)
+                    result["entity__oof_target_std"] = np.where(
+                        np.isfinite(result["entity__oof_target_std"]),
+                        result["entity__oof_target_std"], global_std)
+                    result["entity__dev_count"] = np.where(
+                        np.isfinite(result["entity__dev_count"]),
+                        result["entity__dev_count"], 0.0)
+                    result["entity__time_gap"] = np.where(
+                        np.isfinite(result["entity__time_gap"]),
+                        result["entity__time_gap"], 0.0)
                     return result
 
                 key_full = _entity_key(x, time_column, stable)
