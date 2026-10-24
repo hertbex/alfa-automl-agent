@@ -1,8 +1,8 @@
-# Платформенный запуск
+﻿# Платформенный запуск
 
 **Обновление C/D:** добавлены MAE/R2/Weighted F1/ROC-AUC/LogLoss,
 вероятностные шаблоны, словарь и сводка. Актуальные правила форматов и
-ограничения: [METRICS_AND_PROFILER.md](METRICS_AND_PROFILER.md).
+ограничения: [METRICS_AND_PROFILER.md](archive/METRICS_AND_PROFILER.md).
 Исторические сведения о v1 ниже сохранены; новая сборка — v2.
 
 Вход: `python3 solution.py task.md`. Описание и CSV текущей задачи читаются

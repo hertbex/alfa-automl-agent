@@ -1,60 +1,55 @@
-# Новое: метрики и профайлер
+# alfa-automl-agent · мультиагентный AutoML для платформы Альфа-Банка
 
-Поддержка MAE/R2/Weighted F1/ROC-AUC/LogLoss, вероятностных CSV,
-словаря признаков и краткого отчёта запуска: [METRICS_AND_PROFILER.md](METRICS_AND_PROFILER.md).
+Локальный цикл: Qwen3.8-27B (через прокси организаторов) предлагает гипотезы,
+7 семейств моделей (catboost, lightgbm, xgboost, hist_gradient_boosting,
+random_forest, linear, mlp_torch) обучаются с нуля на фиксированных фолдах,
+лучшие эксперименты блендируются на OOF, победитель публикуется как
+`submission.csv`. Подставных ответов и метрик нет.
 
-# alfa-automl-agent · Qwen + CatBoost
+**Скор-лестница сабмитов:** v3 761.9 → v4 1490.5 → v8 2004.8 → v9/v10 (см.
+REPORT.md, сессии 019-024).
 
-Локальный цикл уже работает: настоящий Qwen3.8-27B предлагает гипотезы,
-CatBoost обучается с нуля, реальные метрики возвращаются модели, лучшие прогнозы
-и обученная модель сохраняются. Подставных ответов и метрик в запуске нет.
+## Живые документы
 
-**Состояние проекта: [DONE.md](DONE.md). План команды: [TASKS.md](TASKS.md).**
+| Док | Что внутри |
+|---|---|
+| [LOCAL_RUN.md](LOCAL_RUN.md) | Запуск обучения и predict локально |
+| [PLATFORM.md](PLATFORM.md) | Платформенный вход, сборка ZIP, окружение (паритет доказан) |
+| [TASKS.md](TASKS.md) | Активные задачи, ожидания по скорам, анти-паттерны |
+| [ANALYSIS.md](ANALYSIS.md) | Восстановленная формула скора платформы |
+| [REPORT.md](REPORT.md) | История сессий с замерами (главный журнал) |
 
-**Начать с [LOCAL_RUN.md](LOCAL_RUN.md)** — запуск обучения и сохранённой модели.
-[API.md](API.md) — подключение предоставленного прокси.
+Исторические доки этапов (API, VALIDATION, SUBMISSION, PREFLIGHT,
+DASHBOARD, OFFLINE, METRICS_AND_PROFILER, DATA_SOURCES, обзоры ревью и
+хендоффов) — в [archive/](archive/); меняйте ссылки при возврате к ним.
 
-Проверено на настоящих открытых данных из кейса: регрессия и классификация.
-Результаты и границы проверки: [VALIDATION.md](VALIDATION.md).
-Добавлены платформенный вход `solution.py task.md`, сборщик плоского ZIP
-и `build_submission.sh` для исходного архива без .git, кэшей и локальных
-логов. Порядок сборки и ограничения: [PLATFORM.md](PLATFORM.md).
-Агент обучает не только CatBoost: зарегистрированы lightgbm, xgboost,
-hist_gradient_boosting, random_forest, linear и mlp_torch со строгими
-контрактами параметров; Qwen выбирает семейство по реальным диагностикам.
-Метрика (RMSE, MAE, R2, Macro F1, Weighted F1, ROC-AUC, LogLoss) определяется
-из task.md через единый реестр qwen_research/metrics.py; фолды фиксируются
-один раз, лучшие эксперименты сохраняют OOF-предсказания для блендинга.
-Успешную оценку Boosters подтверждаем отдельно от локальных метрик.
-
-- [ROLE4.md](ROLE4.md) — контракты для интеграции с командой.
-- [DASHBOARD.md](DASHBOARD.md) — просмотр журнала фактического запуска.
-- [REPORT.md](REPORT.md) — история сессий.
-- [SUBMISSION.md](SUBMISSION.md), [PREFLIGHT.md](PREFLIGHT.md) — ранее созданные проверки CSV.
-
-Изолированные фикстуры находятся только в tests/. Их успех не считается
-подтверждением API или качества обучения.
-
-## Начать работу после клонирования GitHub
+## Быстрый старт после клонирования
 
 ```bash
 git clone https://github.com/n1kktar/alfa-automl-agent.git
 cd alfa-automl-agent
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.local.txt
+python3.12 -m venv .venv && source .venv/bin/activate
+python -m pip install -r requirements.txt   # пины = платформенное окружение
 ```
 
-Задайте OPENAI_API_KEY и OPENAI_BASE_URL в своём окружении по [API.md](API.md).
-Ключа в репозитории нет. Скачайте официальные train/test/sample по
-[DATA_SOURCES.md](DATA_SOURCES.md) в work/data/regression или work/data/classification.
+Задайте `OPENAI_API_KEY` и `OPENAI_BASE_URL` (прокси кейса; контракт — в
+[archive/API.md](archive/API.md)). Ключа в репозитории нет. Официальные
+train/test/sample скачайте по [archive/DATA_SOURCES.md](archive/DATA_SOURCES.md)
+в `work/data/{regression,classification}`.
 
 ```bash
 python run_local.py train --data work/data/regression --target site_eui \
   --task-type regression --seconds 1800 --max-experiments 10 --threads 8
 ```
 
-В GitHub qwen_research, tests и requirements.local.txt лежат в корне репозитория.
-Локальные пути предыдущей машины в историческом отчёте не требуется создавать.
-Обученные бинарные модели и исходные CSV остаются локальными артефактами;
-каждый участник может воспроизвести обучение. Сдача на платформу отдельно.
+Важное: локальные бенчи качества — только в пиновом окружении
+(`requirements.txt`, Python 3.12); непиновые сборки библиотек дают регрессию
+на 2-3 RMSE хуже платформенной (доказано Docker-валидацией, PLATFORM.md).
+Для минимальных образов lightgbm/xgboost нужен libgomp — он лежит в
+`assets/` и подгружается автоматически из ZIP.
+
+## Правила команды
+
+Распределение ролей, ветки `feat/tNN-*`, ревью перед слиянием, бюджет API —
+в [TASKS.md](TASKS.md). Изолированные фикстуры — только в tests/; их успех
+не считается подтверждением качества. Отчёт каждой сессии — в REPORT.md.
