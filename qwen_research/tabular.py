@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .contracts import ExperimentResult
 from .journal import Redactor, atomic_json
+import pandas as pd
 from .metrics import (MetricError, align_probability_matrix, compute_metric,
                       fill_submission_columns,
                       improved as metric_improved, metric_requires_probabilities, metric_spec,
@@ -314,6 +315,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         feature_blocks = tuple(parameters.pop("feature_blocks", ()) or ())
         class_weight_power = (float(parameters.pop("class_weight_power", 0.0) or 0.0)
                               if kind == "classification" else 0.0)
+        target_winsor_q = (float(parameters.pop("target_winsor_q", 0.0) or 0.0)
+                           if kind == "regression" else 0.0)
         if add_missing:
             if "__automl_missing_count" in x:
                 raise DataError("Reserved generated feature name already exists")
@@ -333,6 +336,16 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             if algorithm == CATBOOST_ALGORITHM:
                 parameters["iterations"] = int(fixed_iterations)
         labels = np.log1p(y) if log_target else y
+        winsor_info = None
+        if target_winsor_q > 0.0 and kind == "regression":
+            # Heavy right tails dominate the squared loss; models train on the
+            # clipped target while validation and test stay untouched, so the
+            # reported metric stays honest. Applies to the raw target before
+            # any log transform of the labels.
+            cap = float(pd.Series(y).quantile(target_winsor_q))
+            labels = pd.Series(y).clip(upper=cap)
+            winsor_info = {"quantile": target_winsor_q, "cap": round(cap, 6),
+                           "clipped_rows": int((y > cap).sum())}
         classes = sorted(y.unique()) if kind == "classification" else None
         metric_name = config_metric(config)
         needs_probabilities = (kind == "classification"
@@ -420,7 +433,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                        "effective_parameters": effective_parameters, "algorithm": algorithm,
                        "metric": metric_name, "feature_blocks": feature_info,
                        "class_weight_power": class_weight_power or None,
-                       "calibration": calibration_info}
+                       "calibration": calibration_info,
+                       "target_winsor": winsor_info}
         if kind == "classification":
             from sklearn.metrics import accuracy_score
             diagnostics.update(accuracy=float(accuracy_score(y.iloc[valid], prediction)),
@@ -533,6 +547,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 "feature_blocks": list(feature_blocks),
                 "class_weight_power": class_weight_power or None,
                 "calibration": calibration_info,
+                "target_winsor": winsor_info,
                 "classes": classes if kind == "classification" else None,
                 "data_fingerprint": config.get("data_fingerprint") or data_fingerprint(config["data_directory"])})
             artifacts = {"submission": str(csv_path.resolve()), "model": str(model_path.resolve()),

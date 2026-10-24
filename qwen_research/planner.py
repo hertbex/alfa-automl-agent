@@ -157,6 +157,16 @@ def build_curriculum(task_type: str, allowed) -> list:
             ("xgboost", {"n_estimators": 2000, "max_depth": 8, "learning_rate": 0.04,
                          "subsample": 0.8, "colsample_bytree": 0.7,
                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),
+            # Diversity members for the final blend: different capacity and
+            # weight profiles earn blend slots even when solo-weaker.
+            ("lightgbm", {"n_estimators": 3500, "num_leaves": 63, "learning_rate": 0.02,
+                          "min_child_samples": 40, "feature_fraction": 0.85,
+                          "bagging_fraction": 0.9, "reg_lambda": 1.0,
+                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),
+            ("catboost", {"iterations": 1200, "depth": 6, "learning_rate": 0.06,
+                          "l2_leaf_reg": 5.0, "add_missing_count": True,
+                          "feature_blocks": ["symmetric_pairs", "group_numeric_stats"],
+                          "class_weight_power": 0.35}),
         ],
         # Platform evidence (2026-10-23): the v4 curriculum (feature-block
         # regression presets, catboost first) scored 1490.507 while the v6
@@ -178,6 +188,16 @@ def build_curriculum(task_type: str, allowed) -> list:
             ("xgboost", {"n_estimators": 2000, "max_depth": 8, "learning_rate": 0.04,
                          "subsample": 0.8, "colsample_bytree": 0.7,
                          "feature_blocks": _ALL_BLOCKS}),
+            # Diversity members: blending experiments showed even weaker-but-
+            # different configs earn their slot (the log-target runner-up held
+            # a 0.27 stack coefficient while losing by +1.7 RMSE solo).
+            ("catboost", {"iterations": 2000, "depth": 10, "learning_rate": 0.04,
+                          "l2_leaf_reg": 1.0, "add_missing_count": True,
+                          "feature_blocks": _ALL_BLOCKS}),
+            ("lightgbm", {"n_estimators": 3500, "num_leaves": 63, "learning_rate": 0.02,
+                          "min_child_samples": 40, "feature_fraction": 0.85,
+                          "bagging_fraction": 0.9, "reg_lambda": 1.0,
+                          "feature_blocks": _ALL_BLOCKS}),
         ],
     }
     queue = []
