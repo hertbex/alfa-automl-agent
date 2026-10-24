@@ -41,6 +41,11 @@
   прогон: убедиться, что после пресетов LLM-гипотезы используют
   feature_blocks/веса в схеме и не дублируют пресеты (finding 2 ревью
   Copilot).
+- [ ] **T28 · Вайбкодеры · Передача v9 (см. HANDOFF_v9.md).** Дождаться smoke
+  (`%TEMP%\opencode\v9_smoke.log`), отправить `dist/alfa-automl-v9.zip`
+  (SHA256 25674ab4…e706f), зафиксировать скор в REPORT.md (критерии решения —
+  в хендоффе), разобрать docker-чек v8. Второй слот — только по явному
+  решению. *Готово, когда:* скор v9 в REPORT.md + вердикт по критериям.
 - [ ] **T26 · ИИ № 2 · Predict для feature-моделей.** Сохранять feature
   pipeline в model bundle и покрыть roundtrip-тестом (finding 4 ревью
   Copilot). До закрытия predict.py честно отказывает — использовать
