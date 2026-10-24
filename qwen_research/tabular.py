@@ -549,10 +549,12 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         improved = metric_improved(score, champion_score, metric_name)
         diagnostics["full_refit_performed"] = mode == "research" and improved
         refit_parameters = None
+        refit_statistics_pool = None
         if mode == "research" and improved:
             if config.get("panel_research_v2") and feature_blocks:
                 from .features import build_feature_frame
-                refit_config = dict(config, feature_statistics_indices=list(range(len(y))))
+                refit_statistics_pool = list(range(len(y)))
+                refit_config = dict(config, feature_statistics_indices=refit_statistics_pool)
                 x, xt, _ = build_feature_frame(raw_feature_x, raw_feature_xt, y, refit_config, feature_blocks)
             if f0 is not None:
                 # The full refit re-anchors F0 on the complete training pool:
@@ -664,8 +666,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                                    if contract.get("prediction_kind") == "probability" else {})
             positive = next(iter(probability_columns.values()), None) \
                 if len(probability_columns) == 1 else None
-            metadata = directory / "model-metadata.json"
-            atomic_json(metadata, {"algorithm": algorithm, "parameters": dict(refit_parameters),
+            metadata_payload = {"algorithm": algorithm, "parameters": dict(refit_parameters),
                 "audit_parameters": dict(refit_parameters),
                 "log_target": log_target,
                 "add_missing_count": add_missing, "feature_columns": list(x.columns),
@@ -684,7 +685,29 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 "two_stage": two_stage_info,
                 "two_stage_classification": two_stage_classification_info,
                 "classes": classes if kind == "classification" else None,
-                "data_fingerprint": config.get("data_fingerprint") or data_fingerprint(config["data_directory"])})
+                "data_fingerprint": config.get("data_fingerprint") or data_fingerprint(config["data_directory"])}
+            if feature_blocks:
+                # Persist the exact recipe of the generated feature blocks so
+                # predict_saved can rebuild them for new rows (T26). The
+                # statistics pool is the one the saved refit model was built on.
+                statistics_pool_for_predict = (refit_statistics_pool
+                                               if refit_statistics_pool is not None
+                                               else list(config.get("train_indices") or range(len(y))))
+                atomic_json(directory / "feature-pipeline.json", {
+                    "blocks": list(feature_blocks),
+                    "data_directory": config["data_directory"],
+                    "target": config["target"],
+                    "task_type": kind,
+                    "seed": config["seed"],
+                    "exclude_features": list(config.get("exclude_features") or []),
+                    "panel_research_v2": bool(config.get("panel_research_v2")),
+                    "forecast_period_column": config.get("forecast_period_column"),
+                    "panel_key_policy": config.get("panel_key_policy"),
+                    "oof_folds": config.get("oof_folds"),
+                    "statistics_indices": statistics_pool_for_predict})
+                metadata_payload["feature_pipeline"] = "feature-pipeline.json"
+            metadata = directory / "model-metadata.json"
+            atomic_json(metadata, metadata_payload)
             artifacts = {"submission": str(csv_path.resolve()), "model": str(model_path.resolve()),
                          "metadata": str(metadata.resolve())}
         # The champion and its submission are recorded before the optional OOF
