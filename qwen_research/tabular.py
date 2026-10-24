@@ -805,7 +805,7 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
                     fold_classifier = None
             if fold_classifier is not None:
                 matrix = fold_classifier.predict_rows(fold_x, eval_rows)
-                test_matrix = fold_classifier._frame_probabilities(fold_xt)
+                test_matrix = fold_classifier.predict_frame(fold_xt)
             elif algorithm == CATBOOST_ALGORITHM:
                 fold_model = constructor(**dict(parameters))
                 fold_kwargs = {"sample_weight": fold_weights} if fold_weights is not None else {}

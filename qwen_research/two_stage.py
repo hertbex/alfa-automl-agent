@@ -384,7 +384,10 @@ class TwoStageClassifier:
         total = combined.sum(axis=1, keepdims=True)
         return combined / np.maximum(total, 1e-12)
 
-    def _frame_probabilities(self, frame):
+    def predict_frame(self, frame):
+        """Any frame with the training columns -> aligned probability matrix."""
+        if not self.info.get("active"):
+            raise RuntimeError("two-stage classifier is inactive")
         gate, _ = _predict_any(self.algorithm, "classification",
                                self.gate_prep, self.gate_model, frame)
         rare, _ = _predict_any(self.algorithm, "classification",
@@ -395,9 +398,7 @@ class TwoStageClassifier:
 
     def predict_rows(self, x, rows):
         """Rows of the training frame -> aligned probability matrix."""
-        if not self.info.get("active"):
-            raise RuntimeError("two-stage classifier is inactive")
-        return self._frame_probabilities(x.iloc[np.asarray(list(rows), dtype=int)])
+        return self.predict_frame(x.iloc[np.asarray(list(rows), dtype=int)])
 
     def refit_full(self, x, labels, xt):
         """Refit gate/experts on all rows; returns test probabilities aligned."""
@@ -443,4 +444,4 @@ class TwoStageClassifier:
         self._rare_position = {name: index for index, name in enumerate(self.rare_classes)}
         self._frequent_position = {name: index
                                    for index, name in enumerate(self.frequent_classes)}
-        return self._frame_probabilities(xt)
+        return self.predict_frame(xt)
