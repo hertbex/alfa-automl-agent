@@ -87,6 +87,16 @@ B4 (скрипты entity-matching, вердикт В3), B2 (паритет-ко
 - torch/autogluon/lightautoml НЕ ставлены: 2+ GB колёса по текущей сети;
   попытка после основных задач либо честный блокер в лог.
 
+## Инцидент: удаление feat/night-b с remote
+
+Ветка была запушена (3a3d95f), затем исчезла с remote (обнаружено при пуше
+e4f331b: "couldn't find remote ref"). main не тронут; feat/night-C и
+feat/night-D существуют. Ветка пересоздана теми же тремя коммитами
+(3a3d95f..e4f331b, push без force — remote ref отсутствовал).
+Для агента A: C/D тоже правят qwen_research/tabular.py (two-stage),
+у меня — только блок сериализации чемпиона (feature-pipeline.json) и импорт
+Joblib/метаданных; конфликтные зоны при интеграции: конец _worker.
+
 ## Блокировки
 
 (пока нет)
