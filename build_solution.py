@@ -27,10 +27,15 @@ def build(source, requirements, output, *, seconds=10740, experiments=20):
         code=ast.unparse(ast.fix_missing_locations(tree))+'\n'
         compile(code,path.name,'exec')
         members['automl_'+path.name]=code.encode()
+    # Minimal platform images lack the system libgomp that lightgbm links
+    # against; ship it next to the flat modules (see automl_openmp.py).
+    bundled_omp=Path(source)/'assets'/'libgomp.so.1'
+    if bundled_omp.is_file():
+        members['libgomp.so.1']=bundled_omp.read_bytes()
     output=Path(output);output.parent.mkdir(parents=True,exist_ok=True)
     with zipfile.ZipFile(output,'w',compression=zipfile.ZIP_DEFLATED) as archive:
         for name,data in sorted(members.items()):
-            assert '/' not in name and (name.endswith('.py') or name=='requirements.txt')
+            assert '/' not in name and (name.endswith('.py') or name=='requirements.txt' or name=='libgomp.so.1')
             archive.writestr(name,data)
     assert output.stat().st_size<=100_000_000
     manifest={'zip':str(output.resolve()),'sha256':hashlib.sha256(output.read_bytes()).hexdigest(),

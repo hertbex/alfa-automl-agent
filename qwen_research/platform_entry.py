@@ -98,6 +98,8 @@ def discover_task(task_path):
 
 
 def run_task(task_file, seconds, experiments):
+    from .openmp import ensure_openmp_runtime
+    ensure_openmp_runtime(Path(__file__).resolve().parent)
     from .train import main as train
     import shutil
     started = time.monotonic()

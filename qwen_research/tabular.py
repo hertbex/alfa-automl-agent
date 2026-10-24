@@ -298,6 +298,10 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
     os.environ.pop("OPENAI_API_KEY", None)
     for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[name] = str(threads)
+    from .openmp import ensure_openmp_runtime
+    # Spawned workers import lightgbm/xgboost themselves; make sure the
+    # OpenMP runtime resolves even on minimal images.
+    ensure_openmp_runtime()
     if hasattr(os, "setsid"):
         os.setsid()
     directory = Path(directory)
