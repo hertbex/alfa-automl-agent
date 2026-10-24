@@ -11,8 +11,79 @@ from .submission import PredictionRule, SubmissionSchema, inspect_submission
 from .tabular import DataError
 
 
+def _load_feature_pipeline(directory, metadata):
+    """Return the persisted feature-block recipe, or None for raw-feature models."""
+    if not metadata.get("feature_blocks"):
+        return None
+    path = Path(directory) / "feature-pipeline.json"
+    if not path.is_file():
+        raise DataError("This model was trained with generated feature blocks, but "
+                        "feature-pipeline.json is missing from the model directory; "
+                        "use the published submission.csv instead")
+    pipeline = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("blocks", "data_directory", "target", "task_type", "seed"):
+        if key not in pipeline:
+            raise DataError(f"feature-pipeline.json is incomplete: no {key}")
+    if list(pipeline["blocks"]) != list(metadata["feature_blocks"]):
+        raise DataError("feature-pipeline.json blocks conflict with model metadata")
+    return pipeline
+
+
+def _rebuild_block_features(pipeline, test_path, *, add_missing_count, data_directory=None):
+    """Deterministically regenerate the trained feature blocks for new rows.
+
+    Loads the original training data from the recorded data directory, applies
+    the recorded statistics pool and blocks via build_feature_frame, and
+    returns the generated feature frame for the new test rows plus the
+    categorical column list. Any input mismatch fails loudly instead of
+    producing silently different features.
+    """
+    import numpy as np
+    import pandas as pd
+    from .features import build_feature_frame
+    from .tabular import load_frames
+
+    root = Path(data_directory or pipeline["data_directory"])
+    if not root.is_dir():
+        raise DataError(f"Training data directory is unavailable: {root}; "
+                        "pass --data-dir to point at the original train/test files")
+    config = {"data_directory": str(root.resolve()), "target": pipeline["target"],
+              "task_type": pipeline["task_type"], "seed": pipeline["seed"],
+              "exclude_features": list(pipeline.get("exclude_features") or [])}
+    if pipeline.get("panel_research_v2"):
+        config["panel_research_v2"] = True
+    if pipeline.get("forecast_period_column"):
+        config["forecast_period_column"] = pipeline["forecast_period_column"]
+    if pipeline.get("panel_key_policy"):
+        config["panel_key_policy"] = pipeline["panel_key_policy"]
+    if pipeline.get("oof_folds"):
+        config["oof_folds"] = pipeline["oof_folds"]
+    statistics = pipeline.get("statistics_indices")
+    if statistics is not None:
+        config["feature_statistics_indices"] = [int(index) for index in statistics]
+    _, _, x_raw, _, y, cat = load_frames(config)
+    generated = "__automl_missing_count"
+    frame = pd.read_csv(test_path)
+    if set(x_raw.columns) - set(frame):
+        raise DataError("Test data is missing trained feature columns")
+    xt = frame[list(x_raw.columns)].copy()
+    for name in x_raw.columns:
+        if name in cat:
+            xt[name] = xt[name].fillna("__MISSING__").astype(str)
+        else:
+            xt[name] = pd.to_numeric(xt[name], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    if add_missing_count:
+        if generated in xt or generated in x_raw:
+            raise DataError("Reserved generated feature name already exists")
+        xt[generated] = xt.isna().sum(axis=1)
+        x_raw = x_raw.copy()
+        x_raw[generated] = x_raw.isna().sum(axis=1)
+    _, xt_built, _ = build_feature_frame(x_raw, xt, y, config, tuple(pipeline["blocks"]))
+    return xt_built, cat
+
+
 def predict_saved(model_directory, test_path, sample_path, output_path, *, threads=8,
-                  target=None, task_type=None):
+                  target=None, task_type=None, data_directory=None):
     import numpy as np
     import pandas as pd
     from catboost import CatBoostClassifier, CatBoostRegressor
@@ -21,10 +92,7 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         raise DataError("Use 1..8 threads")
     directory = Path(model_directory).resolve()
     metadata = json.loads((directory / "model-metadata.json").read_text(encoding="utf-8"))
-    if metadata.get("feature_blocks"):
-        raise DataError("This model was trained with generated feature blocks; "
-                        "use the published submission.csv (block-aware predict "
-                        "is not implemented yet)")
+    pipeline = _load_feature_pipeline(directory, metadata)
     target = target or metadata.get("target")
     task_type = task_type or metadata.get("task_type")
     if not target or task_type not in ("regression", "classification"):
@@ -45,19 +113,35 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         raise DataError("Test IDs and order must match the template")
     columns = metadata["feature_columns"]
     generated = "__automl_missing_count"
-    raw_columns = [c for c in columns if c != generated] if metadata["add_missing_count"] else columns
-    if set(raw_columns) - set(frame):
-        raise DataError("Test data is missing trained feature columns")
-    x = frame[raw_columns].copy()
-    cats = metadata["categorical_columns"]
-    for column in raw_columns:
-        if column in cats:
-            x[column] = x[column].fillna("__MISSING__").astype(str)
-        else:
-            x[column] = pd.to_numeric(x[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
-    if metadata["add_missing_count"]:
-        x[generated] = x.isna().sum(axis=1)
-    x = x[columns]
+    if pipeline is not None:
+        xt_built, _ = _rebuild_block_features(pipeline, test_path,
+                                              add_missing_count=metadata["add_missing_count"],
+                                              data_directory=data_directory)
+        diverged = [c for c in columns if c not in xt_built]
+        if diverged:
+            raise DataError("Feature rebuild diverged from training; missing generated "
+                            f"columns: {diverged[:5]}")
+        cats = metadata["categorical_columns"]
+        x = xt_built[columns].copy()
+        for column in columns:
+            if column in cats:
+                x[column] = x[column].fillna("__MISSING__").astype(str)
+            else:
+                x[column] = pd.to_numeric(x[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    else:
+        raw_columns = [c for c in columns if c != generated] if metadata["add_missing_count"] else columns
+        if set(raw_columns) - set(frame):
+            raise DataError("Test data is missing trained feature columns")
+        x = frame[raw_columns].copy()
+        cats = metadata["categorical_columns"]
+        for column in raw_columns:
+            if column in cats:
+                x[column] = x[column].fillna("__MISSING__").astype(str)
+            else:
+                x[column] = pd.to_numeric(x[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        if metadata["add_missing_count"]:
+            x[generated] = x.isna().sum(axis=1)
+        x = x[columns]
     algorithm = metadata.get("algorithm", "catboost")
     metric = metadata.get("metric")
     probabilities = None
@@ -143,6 +227,8 @@ def main(argv=None):
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--target")
     parser.add_argument("--task-type", choices=("regression", "classification"))
+    parser.add_argument("--data-dir", type=Path,
+                        help="Override the training data directory recorded in the model")
     args = parser.parse_args(argv)
     try:
         if args.run:
@@ -165,7 +251,8 @@ def main(argv=None):
         if not args.test or not args.sample:
             raise DataError("Pass --test and --sample, or use --run")
         result = predict_saved(args.model_directory, args.test, args.sample, args.output,
-            threads=args.threads, target=args.target, task_type=args.task_type)
+            threads=args.threads, target=args.target, task_type=args.task_type,
+            data_directory=args.data_dir)
     except (DataError, ValueError, OSError) as exc:
         parser.exit(1, f"Prediction failed: {type(exc).__name__}: {exc}\n")
     print(json.dumps(result, ensure_ascii=False))

@@ -47,6 +47,46 @@ B4 (скрипты entity-matching, вердикт В3), B2 (паритет-ко
   после запуска на официальных CSV, которых на этой машине нет. Блокер
   известен из HANDOFF (официальные CSV отсутствуют локально).
 
+## B1 (T26) — block-aware predict: feature-pipeline в бандле + roundtrip — ВЫПОЛНЕНО
+
+- tabular.py: при сохранении чемпиона с feature_blocks пишется
+  feature-pipeline.json (блоки, data_directory, таргет/тип/seed,
+  exclude_features, panel_research_v2, forecast_period_column,
+  panel_key_policy, oof_folds и ТОЧНЫЙ пул статистики сохранённого рефита);
+  в model-metadata.json добавлен ключ feature_pipeline.
+- predict.py: _load_feature_pipeline + _rebuild_block_features —
+  воспроизводит генерацию признаков для новых строк через load_frames +
+  build_feature_frame с сохранённым пулом; расхождение колонок = громкий
+  DataError. CLI: --data-dir для переопределения каталога данных.
+- tests/test_predict_blockaware.py (4): catboost-roundtrip (прогнозы
+  predict_saved == candidate.csv побитово на том же test.csv),
+  hist_gradient_boosting-roundtrip (joblib-путь), отсутствие
+  feature-pipeline.json -> DataError, недоступный data dir -> DataError с
+  подсказкой --data-dir.
+- Ограничение (честно): жадный поиск панельного ключа имеет wall-clock
+  бюджет 30 c (_PANEL_GREEDY_TIME_S) — на очень больших данных теоретически
+  возможен недетерминизм между обучением и predict; на тестовых и средних
+  данных воспроизведение точное. Персистентность решений жадного поиска —
+  кандидат в следующий шаг.
+- Полный прогон в контейнере v10env-b (пины §0): 237 passed, 2 skipped,
+  95 subtests + test_mas_graph 14 passed/3 skipped. Регрессий нет.
+
+## B2 — окружение v10env-b — обрезанный набор §0 ВСТАЛ, полный (torch/autogluon) отложен
+
+- Прямой pip install больших колёс в контейнере падает по сети
+  (ReadTimeoutError files.pythonhosted.org; первый фоновый запуск погиб при
+  распаковке, dry-run тоже словил таймаут) — воспроизведён рецепт §0.
+- Рабочий рецепт: cross-platform resolve на хосте (pip install --dry-run
+  --report с --platform manylinux_2_17/2_28/2014 --python-version 3.12
+  --only-binary=:all:) -> curl на хосте (77 колёс, 553 MB) -> docker cp ->
+  pip install --no-index --find-links /wheels. Плюс apt-get libgomp1
+  (python:3.12-slim его не несёт; известная тема openmp.py).
+- Стек проверен импортом: numpy 1.26.4 / scipy 1.12.0 / pandas 2.2.3 /
+  sklearn 1.5.2 / catboost 1.2.8 / lightgbm 4.6.0 / xgboost 2.1.4 / optuna /
+  openai / psutil / pytest. mlp_torch-импорт проверю при попытке torch.
+- torch/autogluon/lightautoml НЕ ставлены: 2+ GB колёса по текущей сети;
+  попытка после основных задач либо честный блокер в лог.
+
 ## Блокировки
 
 (пока нет)
