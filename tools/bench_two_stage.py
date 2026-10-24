@@ -94,16 +94,38 @@ def _execute(runner, task, metric, out, plan):
     return rows
 
 
+def run_bayes(data_dir, out_dir, threads=8):
+    """C2 paired bench with the v2 panel blocks (EB columns present)."""
+    plan = []
+    for index, (algorithm, parameters) in enumerate(presets("regression")[:2]):
+        blocks = []
+        for block in parameters["feature_blocks"]:
+            blocks += ["panel_bayes_v2", "panel_lags_v2"] if block == "panel_target_stats" else [block]
+        parameters = dict(parameters, feature_blocks=blocks)
+        for variant, extra in (("ctl", {}), ("ts", {"panel_two_stage": True})):
+            plan.append((f"e{index * 2 + (1 if variant == 'ctl' else 2)}-{variant}",
+                         algorithm, parameters, extra))
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    config = prepare_data(str(data_dir), "site_eui", "regression", out / "config.json")
+    runner = TabularRunner(out / "config.json", out / "experiments", threads=threads)
+    task = SimpleNamespace(task_type="regression", validation_id=config["validation_id"],
+                           metric="RMSE")
+    return _execute(runner, task, "RMSE", out, plan)
+
+
 def main():
     mode, data_dir, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
     if mode == "regression":
         run_group("regression", data_dir, "site_eui", "RMSE", out_dir)
+    elif mode == "regression_bayes":
+        run_bayes(data_dir, out_dir)
     elif mode == "classification":
         run_group("classification", data_dir, "attack_cat", "Macro F1", out_dir)
     elif mode == "robust":
         run_robust(data_dir, out_dir)
     else:
-        raise SystemExit("mode must be regression, classification or robust")
+        raise SystemExit("mode must be regression, regression_bayes, classification or robust")
 
 
 if __name__ == "__main__":

@@ -6,10 +6,10 @@ the hierarchical EB target prior for rows with entity history (warm) or an L1
 GBDT fitted WITHOUT target-derived columns for cold rows. The main model then
 trains on residuals ``y - F0`` and predictions add ``F0`` back. Inside the
 statistics pool the L1 stage uses out-of-fold predictions so each row's F0
-never contains its own label; holdout and test rows use the pool-fit L1. No
-dataset constants: warm/cold detection reads the entity history columns the
-panel block already added (absent columns degrade the stage to pure L1 mode,
-recorded in info).
+never contains its own label; holdout and test rows use the pool-fit L1. The
+stage deactivates when the v2 panel columns are absent: without the EB anchor
+the pure residual stage measured worse (bench 25.10), so the flag is a no-op
+on tasks without panel structure.
 
 Classification (``classification_two_stage``): classes are split by support
 frequency into frequent/rare groups (minimal prefix covering ``_COVERAGE`` of
@@ -164,6 +164,12 @@ def hybrid_init_scores(x, xt, labels, pool, algorithm, parameters,
     if not columns:
         return (np.zeros(len(x)), np.zeros(len(xt)),
                 {"active": False, "reason": "no target-free columns for the L1 stage"})
+    if EB_MEAN_COLUMN not in x.columns or EB_COUNT_COLUMN not in x.columns:
+        # Measured 25.10 (bench-c-reg): without the EB prior the pure L1->L2
+        # residual stage loses 0.8-2.5 RMSE - the hybrid anchor is the point.
+        return (np.zeros(len(x)), np.zeros(len(xt)),
+                {"active": False,
+                 "reason": "panel EB columns absent: the hybrid stage needs the v2 panel blocks"})
     x_l1, xt_l1 = x[columns], xt[columns]
     l1_parameters = _l1_parameters(algorithm, parameters)
 
@@ -230,9 +236,10 @@ def fold_init_scores(x, xt, labels, fit_rows, algorithm, parameters,
     labels = pd.Series(np.asarray(labels, dtype="float64"))
     fit_rows = np.sort(np.asarray(list(fit_rows), dtype=int))
     columns = _l1_columns(x.columns)
-    if not columns or len(fit_rows) < 8:
+    if (not columns or len(fit_rows) < 8
+            or EB_MEAN_COLUMN not in x.columns or EB_COUNT_COLUMN not in x.columns):
         return np.zeros(len(x)), np.zeros(len(xt)), {"active": False,
-                                                     "reason": "fold too small for L1"}
+                                                     "reason": "fold too small or no panel EB columns"}
     x_l1, xt_l1 = x[columns], xt[columns]
     l1_parameters = _l1_parameters(algorithm, parameters)
     prep, model, _, _ = _fit_any(

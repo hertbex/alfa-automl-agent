@@ -180,6 +180,19 @@ class HybridInitScoreTests(unittest.TestCase):
         self.assertFalse(info["active"])
         np.testing.assert_array_equal(f0, np.zeros(len(x)))
 
+    def test_missing_eb_columns_deactivate_the_stage(self):
+        if "lightgbm" not in AVAILABLE:
+            self.skipTest("lightgbm unavailable")
+        x, xt, labels = self.fixture()
+        plain = x.drop(columns=["entity_v2__mean", "entity_v2__count"])
+        plain_xt = xt.drop(columns=["entity_v2__mean", "entity_v2__count"])
+        f0, f0_test, info = hybrid_init_scores(
+            plain, plain_xt, labels, np.arange(500), "lightgbm",
+            self.l1_parameters(), ["facility_type"], threads=2, seed=5)
+        self.assertFalse(info["active"])
+        self.assertIn("panel EB columns", info["reason"])
+        np.testing.assert_array_equal(f0, np.zeros(len(plain)))
+
     def test_fold_variant_matches_warm_column_and_shapes(self):
         if "lightgbm" not in AVAILABLE:
             self.skipTest("lightgbm unavailable")
