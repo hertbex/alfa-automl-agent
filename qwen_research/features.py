@@ -290,6 +290,12 @@ def build_feature_frame(train: pd.DataFrame, test: pd.DataFrame, y: pd.Series,
                     means = grouped.mean()
                     smoothed = (means * counts + _SMOOTHING * prior) / (counts + _SMOOTHING)
                     result["entity__oof_target_mean"] = smoothed.to_dict()
+                    # Within-entity dispersion: volatile consumers behave
+                    # differently from stable ones at the same mean level.
+                    stds = grouped.std()
+                    global_std = float(targets.iloc[positions].std())
+                    result["entity__oof_target_std"] = stds.fillna(
+                        global_std).to_dict()
                 return result
 
             per_fold: List[Tuple[np.ndarray, Dict[str, Dict]]] = []
@@ -311,7 +317,8 @@ def build_feature_frame(train: pd.DataFrame, test: pd.DataFrame, y: pd.Series,
                 priors = {f"entity__rate_{label}": float((targets.iloc[dev_positions] == label).mean())
                           for label in (classes or [])}
             else:
-                priors = {"entity__oof_target_mean": float(targets.iloc[dev_positions].mean())}
+                priors = {"entity__oof_target_mean": float(targets.iloc[dev_positions].mean()),
+                          "entity__oof_target_std": float(targets.iloc[dev_positions].std())}
             priors["entity__dev_count"] = 0.0
             # Test rows use all development rows (no own-fold issue).
             for name, mapping in full_stats.items():
