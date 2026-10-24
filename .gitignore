@@ -40,3 +40,4 @@ preflight-report/
 .DS_Store
 Thumbs.db
 desktop.ini
+.venv312/

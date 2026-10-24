@@ -1,0 +1,32 @@
+{
+  "zip": "D:\\\u0445\u0430\u043a\u0430\u0442\u043e\u043d\u044b\\alfa-automl-agent\\dist\\alfa-automl-v6.zip",
+  "sha256": "d3b0ada3efd5f23346b07aeda45e6a5b5726a7a20e3e253fe3bcfa792eceabbf",
+  "seconds_per_task": 10740,
+  "max_experiments": 20,
+  "files": {
+    "solution.py": "0a1e0a23652bc59b15a0ffe53112b63536af8bd59e6d906791eb64a44b98d784",
+    "requirements.txt": "e5160d2da982783a9e78a060c02a1d5f64fdc5327c56b0976b41bfd459dd7305",
+    "automl_algorithms.py": "9b7a66758e3abb80b3a1ec9f8ea5e59a5cf5e196c2e39f3d9631acdc4507bdb8",
+    "automl_blending.py": "4290f1881ee9139120f3998b011bba925e338fb651b234add0e3081d5e42794e",
+    "automl_calibration.py": "3d5fa7e7850aff54ebe4d6f9d9762c9746d863b73bc7e2c25afa26577d09a5b5",
+    "automl_client.py": "681c0e2457e9881755bab22a58a4b0bf4afb90e014e737f26fabb4639d3616ba",
+    "automl_contracts.py": "bcd82490614d40aa4519302fffb80103243fc8d4bd9151353261051a39a794e7",
+    "automl_controller.py": "70f5fa1feb6c5f2a6300ecc1d3cffe522bd7acc86b806591cca0712fe4b9532c",
+    "automl_dashboard.py": "c58653b31bb546aeebd9c69341c9f3f0f21ed867957db54698a7a0365758bc7a",
+    "automl_dictionary.py": "a1491983e379539473f6891c50239128ba3833afbb93ce9ef2bf1d928dca54e7",
+    "automl_features.py": "dc4e1d8b9e10ac7569ecd82524ace3d754e17aa7821f07d128071725b5b5f3d5",
+    "automl_journal.py": "b70265e0b785c528ca4997d4f122424b166344b08b0347dbb66d321796370072",
+    "automl_live.py": "6273eec77b0ef3834e0db69c6c0c76a552f33f5df06cc73320f7dcdbdafc2873",
+    "automl_mas_graph.py": "683517ad12678740f090660e08ecba779bede424d8422334a15db0ca2b040349",
+    "automl_metrics.py": "88c6ab8ef35eb6e2dfb937292d72faf67fb6d7dc7afcf7d4fd9436a22b5866ef",
+    "automl_planner.py": "e033d369e51038531ea689fb1639c4e57e212e20dabc3c025c2287541adb10e8",
+    "automl_platform_entry.py": "1c90fc772d0d76b83095d950c4c1fd62e156b5d06ba62f0032b39329d6cabdb9",
+    "automl_predict.py": "3178c7719a2191e18f4eebc22c902b42dc0dff6032fc201aee234a6a9767264b",
+    "automl_preflight.py": "dc97d11dad2ffabd17c5dc1608fed160a975f4f881cee9dd62b9cd7dd95ef3c2",
+    "automl_run_summary.py": "a47c152bdb2b6f0d392174bbd45a10ea919226a279c0f534fa6ca58122426fbd",
+    "automl_status.py": "f0894d1c623aa0a9c4864e6744747cb21a82c6a1178411ab2a5a377d83ad61bd",
+    "automl_submission.py": "a313afd1409cb83437810be4291e291b16ee2e4dc79fde10c0b32770e04b1b2e",
+    "automl_tabular.py": "973d65ab8a236208e4b13546743e08de3eede52e2ae703dac2ea2a8379cca0d8",
+    "automl_train.py": "12fad98319bb09ebf876754207088ed3dc8600746edeea92373893cf9a189f40"
+  }
+}
