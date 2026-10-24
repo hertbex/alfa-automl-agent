@@ -99,6 +99,7 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
         return train, test, info
     if len(np.unique(pool)) != len(pool) or pool.min() < 0 or pool.max() >= len(train):
         raise ValueError('Invalid panel statistics training pool')
+    pool = np.sort(pool)  # fold encodings must not depend on caller index order
     targets = pd.to_numeric(pd.Series(np.asarray(y)), errors='raise')
     times = pd.to_numeric(train[tcol], errors='coerce').to_numpy()
     test_times = pd.to_numeric(test[tcol], errors='coerce').to_numpy()

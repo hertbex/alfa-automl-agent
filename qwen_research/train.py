@@ -219,7 +219,9 @@ def main(argv=None):
     # Final blending happens inside the remaining budget and before the audit;
     # it never trains and cannot corrupt the published submission on failure.
     blend = None
-    if summary.best_result is not None and args.seconds - (time.monotonic() - started) > 30:
+    if config.get("panel_research_v2"):
+        blend = {"status": "skipped", "reason": "forecast OOF test predictions average models with unequal history; keep full-refit champion"}
+    if not config.get("panel_research_v2") and summary.best_result is not None and args.seconds - (time.monotonic() - started) > 30:
         try:
             blend_pool = list(publications)
             for oof_candidate in _collect_oof_candidates(run / "experiments", publications):
