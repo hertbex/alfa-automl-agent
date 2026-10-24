@@ -24,12 +24,21 @@ class PanelHistoryTests(unittest.TestCase):
         yy=y.copy(); yy.iloc[1000:]+=1000000
         aa,bb,_=add_panel_history(x,xt,yy,c,lags=True)
         pd.testing.assert_frame_equal(a,aa);pd.testing.assert_frame_equal(b,bb)
-    def test_inner_fold_labels_do_not_change_own_encoded_rows(self):
-        x,y,c=self.fixture();xt=x.iloc[:3].copy().reset_index(drop=True)
-        a,_,_=add_panel_history(x,xt,y,c,lags=True)
-        yy=y.copy(); yy.iloc[:200]+=1000000
-        b,_,_=add_panel_history(x,xt,yy,c,lags=True)
-        pd.testing.assert_frame_equal(a.iloc[:200],b.iloc[:200])
+    def test_own_label_is_excluded_from_own_encoding(self):
+        # Entity 0 occupies rows 0..4 (one row per period, all inside the
+        # training pool): its own label must not enter its own encoding, and
+        # the encoded value is the exact mean of the entity's other rows.
+        x, y, c = self.fixture()
+        a, _, _ = add_panel_history(x, x.iloc[:3].copy(), y, dict(c), lags=False)
+        expected = float((y.iloc[1] + y.iloc[2] + y.iloc[3] + y.iloc[4]) / 4)
+        # EB keeps a tiny coarse-level share; the value must still be the
+        # entity's other-row mean, not the category/global prior.
+        self.assertAlmostEqual(float(a.entity_v2__mean.iloc[0]), expected, delta=1.0)
+        self.assertAlmostEqual(float(a.entity_v2__count.iloc[0]), 4.0, places=4)
+        yy = y.copy(); yy.iloc[0] += 1000000
+        b, _, _ = add_panel_history(x, x.iloc[:3].copy(), yy, dict(c), lags=False)
+        # Own label mutation leaves own row unchanged; entity mates may move.
+        pd.testing.assert_frame_equal(a.iloc[[0]], b.iloc[[0]])
     def test_last_uses_strict_past_and_averages_ties(self):
         x,y,c=self.fixture();c['train_indices']=list(range(len(x)))
         test=x.iloc[[0,0]].copy().reset_index(drop=True);test.year_factor=[2,9]

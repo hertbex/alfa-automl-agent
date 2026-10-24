@@ -354,18 +354,30 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             xt["__automl_missing_count"] = xt.isna().sum(axis=1)
         raw_feature_x, raw_feature_xt = x.copy(), xt.copy()
         feature_info = {"requested_blocks": list(feature_blocks), "added_columns": 0}
-        if feature_blocks:
-            from .features import build_feature_frame
-            x, xt, feature_info = build_feature_frame(x, xt, y, config, feature_blocks)
-        if log_target and bool((y < 0).any()):
-            raise DataError("log_target requires nonnegative targets")
         fit = config["train_indices"]
         valid = config["valid_indices"]
-        if mode == "audit":
+        statistics_pool = None
+        if mode in ("audit", "forecast_member"):
+            # Both audit modes score the untouched audit holdout: members train
+            # on the full development pool and never see audit rows or labels.
             fit = fit + valid
             valid = config["audit_indices"]
+            # Generated feature statistics must come from the same training
+            # pool the member model actually fits on.
+            statistics_pool = list(fit)
             if algorithm == CATBOOST_ALGORITHM:
                 parameters["iterations"] = int(fixed_iterations)
+            elif fixed_iterations:
+                iterations_key = ALGORITHM_FAMILIES[algorithm]["iterations_key"]
+                if iterations_key:
+                    parameters[iterations_key] = int(fixed_iterations)
+        if feature_blocks:
+            from .features import build_feature_frame
+            build_config = (dict(config, feature_statistics_indices=statistics_pool)
+                            if statistics_pool is not None else config)
+            x, xt, feature_info = build_feature_frame(x, xt, y, build_config, feature_blocks)
+        if log_target and bool((y < 0).any()):
+            raise DataError("log_target requires nonnegative targets")
         labels = np.log1p(y) if log_target else y
         winsor_info = None
         if target_winsor_q > 0.0 and kind == "regression":
@@ -399,7 +411,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 if optimize_macro_f1:
                     parameters["eval_metric"] = "TotalF1:average=Macro;use_weights=false"
             model = constructor(**parameters)
-            kwargs = {} if mode == "audit" else {"eval_set": (x.iloc[valid], labels.iloc[valid]),
+            kwargs = {} if mode in ("audit", "forecast_member") else {"eval_set": (x.iloc[valid], labels.iloc[valid]),
                         "early_stopping_rounds": 80, "use_best_model": True}
             if sample_weights is not None:
                 kwargs["sample_weight"] = sample_weights
@@ -421,8 +433,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                                                       "elapsed_s": time.monotonic() - started})
             prep, model, best_iterations = prepare_and_fit(
                 algorithm, kind, parameters, x.iloc[fit], labels.iloc[fit],
-                None if mode == "audit" else x.iloc[valid],
-                None if mode == "audit" else labels.iloc[valid],
+                None if mode in ("audit", "forecast_member") else x.iloc[valid],
+                None if mode in ("audit", "forecast_member") else labels.iloc[valid],
                 x, xt, cat, threads=threads, seed=config["seed"],
                 optimize_macro_f1=optimize_macro_f1, sample_weight=sample_weights)
             valid_matrix = prep.transform(x.iloc[valid])
@@ -438,7 +450,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             prediction = np.expm1(prediction)
         calibration_info = None
         if (kind == "classification" and not needs_probabilities
-                and probabilities is not None and mode != "audit"):
+                and probabilities is not None and mode not in ("audit", "forecast_member")):
             # Label metrics: fit per-class multipliers on the out-of-sample
             # validation probabilities and re-predict with them. Rare-class
             # recall under Macro F1 recovers without touching the model.
@@ -589,9 +601,26 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                          "metadata": str(metadata.resolve())}
         # The champion and its submission are recorded before the optional OOF
         # stage; a timeout during OOF therefore cannot lose a valid submission.
+        if mode == "forecast_member":
+            # Audit-period predictions of the development-pool member. The
+            # ensemble weights and gate are derived from these rows only; the
+            # published test forecast stays the saved full-history refit.
+            member_path = directory / "forecast-member.npz"
+            member_kind = ("probabilities"
+                           if kind == "classification" and probabilities is not None else "values")
+            payload = {"rows": np.asarray(valid, dtype=np.int64),
+                       "kind": np.asarray(member_kind)}
+            if member_kind == "probabilities":
+                payload["classes"] = np.asarray([str(value) for value in classes])
+                payload["prediction"] = np.asarray(probabilities, dtype="float64")
+            else:
+                payload["prediction"] = np.asarray(prediction, dtype="float64")
+            np.savez(member_path, **payload)
+            artifacts = {"forecast_member": str(member_path.resolve())}
         atomic_json(directory / "worker-result.json", {"status": "succeeded", "score": score,
             "duration_s": time.monotonic() - started, "diagnostics": diagnostics,
-            "artifacts": artifacts, "evaluation": "untouched_audit_holdout" if mode == "audit" else "development_validation"})
+            "artifacts": artifacts,
+            "evaluation": "untouched_audit_holdout" if mode in ("audit", "forecast_member") else "development_validation"})
         if mode == "research":
             # OOF artifacts are saved for EVERY successful experiment so the
             # final blend can combine families, not only successive champions.
@@ -890,6 +919,50 @@ class TabularRunner:
             return self._launch("audit", algorithm, parameters, timeout_s, mode="audit",
                                 fixed_iterations=metadata["best_iterations"])
         return self._launch("audit", algorithm, dict(metadata["audit_parameters"]), timeout_s, mode="audit")
+
+    def forecast_member(self, publication, *, timeout_s):
+        """Retrain one published champion on the full development pool with its
+        recorded iteration count and return its untouched-audit predictions.
+
+        The training pool is structurally fit+valid indices; audit rows and
+        labels are used only for scoring. Test prediction stays the saved
+        full-history refit forecast (candidate.csv). Returns None on failure.
+        """
+        import numpy as np
+        artifacts = publication.get("artifacts") or {}
+        metadata_path = artifacts.get("metadata")
+        if not metadata_path or not Path(metadata_path).is_file():
+            return None
+        metadata = json.loads(Path(metadata_path).read_text(encoding="utf-8"))
+        algorithm = metadata.get("algorithm", CATBOOST_ALGORITHM)
+        if algorithm == CATBOOST_ALGORITHM or "audit_parameters" not in metadata:
+            parameters = (dict(self.baseline_parameters)
+                          if publication.get("algorithm") == "baseline"
+                          else dict(publication.get("parameters") or {}))
+            fixed = int(metadata.get("best_iterations") or 0) or None
+        else:
+            parameters = dict(metadata["audit_parameters"])
+            fixed = None
+        result = self._launch("forecast-" + str(publication.get("experiment_id", "member")),
+                              algorithm, parameters, timeout_s,
+                              mode="forecast_member", fixed_iterations=fixed)
+        if result.get("status") != "succeeded":
+            return None
+        member_path = (result.get("artifacts") or {}).get("forecast_member")
+        if not member_path or not Path(member_path).is_file():
+            return None
+        with np.load(member_path, allow_pickle=False) as payload:
+            rows = payload["rows"].astype(int)
+            kind = str(payload["kind"])
+            prediction = payload["prediction"]
+            classes = [str(value) for value in payload["classes"]] if "classes" in payload else None
+        score = result.get("score")
+        if not isinstance(score, (int, float)) or not math.isfinite(score):
+            return None
+        return {"experiment_id": str(publication.get("experiment_id")), "score": float(score),
+                "rows": rows, "kind": kind, "classes": classes,
+                "prediction": np.asarray(prediction, dtype="float64"),
+                "duration_s": float(result.get("duration_s") or 0.0)}
 
 
 # Backwards-compatible name for earlier integrations and tests.

@@ -1,0 +1,250 @@
+"""Forecast-regime ensemble: gate math, worker path and leakage isolation.
+
+Fixtures are synthetic; they verify contracts and structural leakage bounds,
+not model quality (AGENTS.md rule).
+"""
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from qwen_research.temporal_ensemble import (blend_forecast_champions,
+                                             inverse_error_weights)
+
+
+def make_task():
+    return SimpleNamespace(task_type="regression", metric="RMSE", target="target",
+                           validation_id="v-test")
+
+
+class WeightTests(unittest.TestCase):
+    def test_inverse_error_weights_sum_to_one(self):
+        weights = inverse_error_weights([2.0, 4.0, 8.0])
+        self.assertAlmostEqual(sum(weights), 1.0)
+        self.assertAlmostEqual(weights[0], 4 / 7)
+        self.assertTrue(weights[0] > weights[1] > weights[2])
+
+    def test_zero_and_negative_scores_are_bounded(self):
+        weights = inverse_error_weights([0.0, 1.0])
+        self.assertTrue(all(w > 0 for w in weights))
+        self.assertAlmostEqual(sum(weights), 1.0)
+
+
+class FakeRunner:
+    def __init__(self, predictions, scores):
+        self.predictions = predictions
+        self.scores = scores
+        self.calls = []
+
+    def forecast_member(self, publication, *, timeout_s):
+        self.calls.append((publication["experiment_id"], timeout_s))
+        index = len(self.calls) - 1
+        experiment_id = publication["experiment_id"]
+        return {"experiment_id": experiment_id, "score": self.scores[experiment_id],
+                "rows": self.rows, "kind": "values", "classes": None,
+                "prediction": self.predictions[experiment_id], "duration_s": 1.0}
+
+
+class FakePublisher:
+    def __init__(self, root, sample_path):
+        self.artifacts_root = root
+        self.schema = SimpleNamespace(sample_path=sample_path)
+        self.published = []
+
+    def __call__(self, experiment, result):
+        self.published.append((experiment, result))
+        return SimpleNamespace(experiment_id=experiment.experiment_id)
+
+
+def write_publication(root, experiment_id, values, target="target"):
+    import pandas as pd
+    directory = root / experiment_id
+    directory.mkdir(parents=True, exist_ok=True)
+    submission = directory / "candidate.csv"
+    pd.DataFrame({"row_id": [f"r{i}" for i in range(len(values))],
+                  target: values}).to_csv(submission, index=False)
+    metadata = directory / "model-metadata.json"
+    metadata.write_text("{}", encoding="utf-8")
+    return {"experiment_id": experiment_id, "score": 1.0, "algorithm": "catboost",
+            "parameters": {}, "metric": "RMSE",
+            "artifacts": {"submission": str(submission), "metadata": str(metadata)}}
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        import pandas as pd
+        self.np = np
+        self.pd = pd
+
+    def build(self, tmp, audit_truth, member_predictions, member_scores, candidate_values=None):
+        root = Path(tmp)
+        root.mkdir(parents=True, exist_ok=True)
+        sample_path = root / "sample.csv"
+        self.pd.DataFrame({"row_id": [f"r{i}" for i in range(6)],
+                           "target": [0.0] * 6}).to_csv(sample_path, index=False)
+        config = {"audit_indices": [2, 3, 4, 5]}
+        task = make_task()
+        y = self.pd.Series([9.0, 11.0, *audit_truth], index=range(6))
+        candidate_values = candidate_values or {}
+        publications = [write_publication(root, name, candidate_values.get(name, [1.0] * 6))
+                        for name in member_predictions]
+        runner = FakeRunner(member_predictions, member_scores)
+        runner.rows = self.np.asarray(config["audit_indices"])
+        publisher = FakePublisher(root / "artifacts", sample_path)
+        return task, config, runner, publisher, publications, y
+
+    def test_ensemble_published_on_true_audit_improvement(self):
+        truth = self.np.asarray([10.0, 12.0, 14.0, 16.0])
+        predictions = {"m1": truth + [2.0, -2.0, 2.0, -2.0],
+                       "m2": truth + [-2.0, 2.0, -2.0, 2.0]}
+        with tempfile.TemporaryDirectory() as tmp:
+            task, config, runner, publisher, publications, y = self.build(
+                tmp, truth, predictions, {"m1": 2.0, "m2": 2.0},
+                candidate_values={"m1": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                                  "m2": [0.0] * 6})
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=200.0)
+            self.assertEqual(info["status"], "ensemble_published", info)
+            self.assertEqual(info["ensemble_audit_score"], 0.0)
+            self.assertEqual(len(publisher.published), 1)
+            experiment, result = publisher.published[0]
+            self.assertEqual(result.status, "succeeded")
+            csv = result.artifacts["submission"]
+            blended = self.pd.read_csv(csv)["target"].to_numpy()
+            # Weights 0.5/0.5 over forecasts [1..6] and [0..0].
+            self.np.testing.assert_allclose(blended, [0.5, 1.0, 1.5, 2.0, 2.5, 3.0])
+
+    def test_champion_kept_when_blend_does_not_improve_audit(self):
+        truth = self.np.asarray([10.0, 12.0, 14.0, 16.0])
+        predictions = {"m1": truth + 1.0, "m2": truth + 5.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            task, config, runner, publisher, publications, y = self.build(
+                tmp, truth, predictions, {"m1": 1.0, "m2": 5.0})
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=200.0)
+            self.assertEqual(info["status"], "single_model_kept", info)
+            self.assertEqual(len(publisher.published), 0)
+            self.assertGreater(info["ensemble_audit_score"], info["single_audit_score"])
+
+    def test_skips_without_two_candidates_or_audit_rows(self):
+        truth = self.np.asarray([10.0, 12.0, 14.0, 16.0])
+        predictions = {"m1": truth}
+        with tempfile.TemporaryDirectory() as tmp:
+            task, config, runner, publisher, publications, y = self.build(
+                tmp, truth, predictions, {"m1": 2.0})
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=200.0)
+            self.assertEqual(info["status"], "skipped")
+            self.assertIn("two", info["reason"])
+        with tempfile.TemporaryDirectory() as tmp:
+            task, config, runner, publisher, publications, y = self.build(
+                tmp, truth, predictions, {"m1": 2.0})
+            config["audit_indices"] = [5]
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=200.0)
+            self.assertEqual(info["status"], "skipped")
+        with tempfile.TemporaryDirectory() as tmp:
+            task, config, runner, publisher, publications, y = self.build(
+                tmp, truth, predictions, {"m1": 2.0})
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=10.0)
+            self.assertEqual(info["status"], "skipped")
+            self.assertEqual(runner.calls, [])
+
+    def test_classification_and_mismatched_rows_are_refused(self):
+        truth = self.np.asarray([10.0, 12.0, 14.0, 16.0])
+        predictions = {"m1": truth, "m2": truth + 1.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            task, config, runner, publisher, publications, y = self.build(
+                tmp, truth, predictions, {"m1": 1.0, "m2": 2.0})
+            task.task_type = "classification"
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=200.0)
+            self.assertEqual(info["status"], "skipped")
+        with tempfile.TemporaryDirectory() as tmp:
+            task, config, runner, publisher, publications, y = self.build(
+                tmp, truth, predictions, {"m1": 1.0, "m2": 2.0})
+            runner.rows = self.np.asarray([9, 9, 9, 9])
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=200.0)
+            self.assertEqual(info["status"], "skipped")
+            self.assertIn("audit rows", info["reason"])
+
+    def test_never_raises_on_broken_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info = blend_forecast_champions(make_task(), {}, None, None, [],
+                                            y=self.pd.Series(dtype="float64"),
+                                            timeout_s=10.0)
+            self.assertIn(info["status"], ("skipped", "failed"))
+
+
+class WorkerMemberTests(unittest.TestCase):
+    def task_spec(self, config):
+        return SimpleNamespace(task_type="regression", validation_id=config["validation_id"],
+                               metric="RMSE")
+
+    def proposal(self, algorithm, parameters):
+        return SimpleNamespace(algorithm=algorithm, parameters=parameters, feature_code=None)
+
+    def test_member_trains_on_development_only_and_ignores_audit_targets(self):
+        if "catboost" not in available():
+            self.skipTest("catboost unavailable")
+        import numpy as np
+        import pandas as pd
+        from qwen_research.tabular import TabularRunner, prepare_data
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_frames(root)
+            config = prepare_data(str(root), "target", "regression", root / "config.json")
+            task = self.task_spec(config)
+            runner = TabularRunner(root / "config.json", root / "experiments", threads=2)
+            spec = SimpleNamespace(experiment_id="e000", proposal=self.proposal("baseline", {}))
+            result = runner.run(task, spec, timeout_s=240)
+            self.assertEqual(result.status, "succeeded", result.error)
+            publication = {"experiment_id": "e000", "score": result.score,
+                           "algorithm": "baseline", "parameters": {},
+                           "artifacts": dict(result.artifacts)}
+            audit_rows = config["audit_indices"]
+            member = runner.forecast_member(publication, timeout_s=240)
+            self.assertIsNotNone(member)
+            self.assertEqual(list(member["rows"]), audit_rows)
+            self.assertTrue(np.isfinite(member["prediction"]).all())
+            # Structural leakage bound: mutating audit targets must not change
+            # the member prediction, only its audit score.
+            frame = pd.read_csv(root / "train.csv")
+            frame.loc[audit_rows, "target"] += 1e6
+            frame.to_csv(root / "train.csv", index=False)
+            mutated = runner.forecast_member(publication, timeout_s=240)
+            self.assertIsNotNone(mutated)
+            self.assertNotEqual(mutated["score"], member["score"])
+            np.testing.assert_allclose(mutated["prediction"], member["prediction"])
+
+
+def available():
+    from qwen_research.algorithms import available_algorithms
+    return set(available_algorithms())
+
+
+def write_frames(root):
+    """Synthetic panel regression: one entity across six yearly periods."""
+    import pandas as pd
+    rows = []
+    for entity in range(40):
+        level = 5.0 * (entity % 7)
+        for period in range(1, 7):
+            value = level + 2.0 * period + ((entity * 13 + period * 7) % 11) / 10.0
+            rows.append({"row_id": f"e{entity:03d}p{period}", "entity": f"b{entity % 7}",
+                         "year_factor": period, "size": 10.0 + entity % 5,
+                         "target": round(value, 4)})
+    frame = pd.DataFrame(rows)
+    train, test = frame.iloc[:200], frame.iloc[200:]
+    train.to_csv(root / "train.csv", index=False)
+    test.drop(columns=["target"]).to_csv(root / "test.csv", index=False)
+    sample = test[["row_id"]].copy()
+    sample["target"] = 0.0
+    sample.to_csv(root / "sample_submission.csv", index=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

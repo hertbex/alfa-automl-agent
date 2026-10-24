@@ -220,7 +220,26 @@ def main(argv=None):
     # it never trains and cannot corrupt the published submission on failure.
     blend = None
     if config.get("panel_research_v2"):
-        blend = {"status": "skipped", "reason": "forecast OOF test predictions average models with unequal history; keep full-refit champion"}
+        # Forecast regime: legacy OOF blending averages fold models with
+        # unequal history, so the ensemble instead re-scores full-history
+        # champions on the untouched audit period and is published only on a
+        # measured improvement there. Failures keep the champion submission.
+        if summary.best_result is not None:
+            from .temporal_ensemble import blend_forecast_champions
+            ensemble_budget = args.seconds - (time.monotonic() - started)
+            blend = blend_forecast_champions(task, config, runner, publisher,
+                                             publications, y=y,
+                                             timeout_s=max(0.0, ensemble_budget))
+            if blend.get("status") == "ensemble_published":
+                print("FORECAST BLEND", blend["members"], "audit", blend["ensemble_audit_score"],
+                      "single", blend["single_audit_score"], flush=True)
+            elif blend.get("status") == "single_model_kept":
+                print("FORECAST BLEND kept single champion; audit", blend.get("single_audit_score"),
+                      "ensemble", blend.get("ensemble_audit_score"), flush=True)
+            elif blend.get("reason"):
+                print("FORECAST BLEND skipped:", blend["reason"], flush=True)
+        else:
+            blend = {"status": "skipped", "reason": "no trained champion"}
     if not config.get("panel_research_v2") and summary.best_result is not None and args.seconds - (time.monotonic() - started) > 30:
         try:
             blend_pool = list(publications)

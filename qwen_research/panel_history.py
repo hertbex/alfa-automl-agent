@@ -64,7 +64,7 @@ def eb_strength(groups):
 def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
     from .features import detect_time_column
     tcol = detect_time_column(train)
-    info = {'active': False, 'policy': 'outer_train_only; inner_fold_exclusion; strict_past_lags'}
+    info = {'active': False, 'policy': 'outer_train_only; leave_one_row_out; strict_past_lags'}
     if tcol is None or config.get('task_type') != 'regression' or len(train) < 1000:
         return train, test, info
     chosen, signature = choose_keys(train, tcol)
@@ -112,7 +112,50 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
     out_test = np.full((len(test), len(columns)), np.nan)
     strengths = []
 
-    def compute(outside, queries, qkeys, qt):
+    def eb_strength_rows(table, lookup):
+        """Row-wise EB strength with the row's own label excluded everywhere.
+
+        Mirrors eb_strength (one-way ANOVA moment estimate) recomputed per
+        query row without that row, so no supervised value - prior, within or
+        between variance - contains the encoded row's own target.
+        """
+        y = table.y.to_numpy(dtype="float64")
+        group = pd.factorize(table.key.to_numpy(), sort=False)[0]
+        k = int(group.max()) + 1 if len(group) else 0
+        n_g = np.bincount(group, minlength=k).astype("float64")
+        S_g = np.bincount(group, weights=y, minlength=k)
+        S2_g = np.bincount(group, weights=y * y, minlength=k)
+        ss_g = S2_g - S_g ** 2 / n_g
+        N = float(len(table)); T = float(y.sum()); T2 = float((y * y).sum())
+        within = float(ss_g.sum())
+        a2sq = float((n_g * (S_g / n_g) ** 2).sum())
+        n2_total = float((n_g ** 2).sum())
+        g = lookup
+        y_i = y[g]
+        singleton = n_g[g] <= 1.0
+        n = n_g[g] - 1.0
+        S_q = S_g[g] - y_i
+        mean_q = np.where(singleton, 0.0, S_q / np.where(singleton, 1.0, n))
+        n_q = np.where(singleton, 0.0, n)
+        within_q = within - ss_g[g] + np.where(singleton, 0.0, S2_g[g] - y_i ** 2 - S_q ** 2 / np.where(singleton, 1.0, n))
+        Nq = N - 1.0
+        Tq = T - y_i
+        kq = k - singleton.astype("float64")
+        grand_q = Tq / Nq
+        a2sq_q = a2sq - (n_g[g] * (S_g[g] / n_g[g]) ** 2) + n_q * mean_q ** 2
+        between_num_q = a2sq_q - 2 * grand_q * Tq + grand_q ** 2 * Nq
+        n2_q = n2_total - (n_g[g] ** 2) + n_q ** 2
+        with np.errstate(divide="ignore", invalid="ignore"):
+            n0_q = (Nq - n2_q / Nq) / (kq - 1.0)
+            msw_q = within_q / (Nq - kq)
+            msb_q = between_num_q / (kq - 1.0)
+            between_q = np.maximum((msb_q - msw_q) / np.where(n0_q > 0, n0_q, np.nan), 0.0)
+            m = np.where(between_q > 0,
+                         np.where(msw_q == 0, .001, msw_q / np.maximum(between_q, 1e-12)),
+                         np.where(msw_q == 0, 10.0, 1000.0))
+        return np.clip(m, .001, 1000.0)
+
+    def compute(outside, queries, qkeys, qt, *, leave_self_out=False):
         prior = float(targets.iloc[outside].mean())
         std = float(targets.iloc[outside].std())
         std = std if np.isfinite(std) else 0.
@@ -123,15 +166,54 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
                 'y': targets.iloc[outside].to_numpy(), 'time': times[outside]})
             grouped = table.groupby('key', sort=False)['y']
             count, mean = grouped.count(), grouped.mean()
-            m = eb_strength(grouped) if adaptive else 10.
-            strengths.append(m)
             ids = query_key.iloc[queries]
-            n = ids.map(count).fillna(0).to_numpy()
-            mu = ids.map(mean).to_numpy()
+            if leave_self_out:
+                # Exact leave-one-row-out: a pool row is encoded from its
+                # entity's other pool rows only, mimicking forecast-time
+                # availability while keeping its own label out. Fold blocks
+                # would drop whole entities when rows are stored grouped.
+                y_all = table.y.to_numpy(dtype="float64")
+                codes = pd.factorize(np.concatenate([table.key.to_numpy(),
+                    query_key.iloc[queries].to_numpy()]), sort=False)[0]
+                lookup = codes[len(table):]
+                in_group = lookup < len(table)
+                safe = np.where(in_group, lookup, 0)
+                own = y_all[safe]
+                group_of = pd.factorize(table.key.to_numpy(), sort=False)[0]
+                k = int(group_of.max()) + 1
+                n_g = np.bincount(group_of, minlength=k).astype("float64")
+                S_g = np.bincount(group_of, weights=y_all, minlength=k)
+                S2_g = np.bincount(group_of, weights=y_all * y_all, minlength=k)
+                n = np.where(in_group, n_g[safe] - 1.0, 0.0)
+                total = np.where(in_group, S_g[safe] - own, 0.0)
+                mu = np.divide(total, n, out=np.full_like(total, np.nan), where=n > 0)
+                square = np.where(in_group, S2_g[safe] - own ** 2, 0.0)
+                centered = square - total ** 2 / np.where(n > 0, n, 1.0)
+                sd = np.sqrt(np.maximum(centered / np.where(n > 1, n - 1.0, 1.0), 0.0))
+                sd = np.where(n > 1, sd, np.nan)
+                # Every supervised quantity drops the own label: prior, std
+                # and the EB strength itself (see eb_strength_rows).
+                pool_n = float(len(table)); pool_total = float(y_all.sum())
+                pool_sq = float((y_all * y_all).sum())
+                prior_row = (pool_total - np.where(in_group, own, 0.0)) / max(pool_n - 1.0, 1.0)
+                spread = (pool_sq - np.where(in_group, own ** 2, 0.0)) - prior_row ** 2 * (pool_n - 1.0)
+                std_row = np.sqrt(np.maximum(spread / max(pool_n - 2.0, 1.0), 0.0))
+                m = eb_strength_rows(table, safe) if adaptive else np.full(len(queries), 10.0)
+                strengths.extend([float(np.min(m)), float(np.max(m))])
+                base = prior_row
+                fallback = std_row
+            else:
+                m = eb_strength(grouped) if adaptive else 10.
+                strengths.append(m)
+                ids = query_key.iloc[queries]
+                n = ids.map(count).fillna(0).to_numpy(dtype="float64")
+                mu = ids.map(mean).to_numpy(dtype="float64")
+                sd = ids.map(grouped.std()).to_numpy(dtype="float64")
+                base = result[:, 0]
+                fallback = std
             weight = n/(n+m)
-            result[:, 0] = np.where(n > 0, weight*np.nan_to_num(mu)+(1-weight)*result[:, 0], result[:, 0])
-            sd = ids.map(grouped.std()).to_numpy()
-            result[:, 1] = np.where(np.isfinite(sd), sd, result[:, 1])
+            result[:, 0] = np.where(n > 0, weight*np.nan_to_num(mu)+(1-weight)*base, base)
+            result[:, 1] = np.where(np.isfinite(sd), sd, fallback)
             result[:, 2] = np.where(n > 0, n, result[:, 2])
             if lags:
                 # <=25 periods by trigger: bounded group aggregation per horizon.
@@ -160,13 +242,9 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
                         result[at, j+3] = np.asarray(value)[use]
         return result
 
-    # Inner folds cover ONLY the allowed outer training pool. Non-pool rows
-    # (validation/audit) use the full pool, never their own or each other's y.
-    inner = np.array_split(pool, min(5, len(pool)))
-    for fold in inner:
-        outside = np.setdiff1d(pool, fold)
-        if len(outside):
-            out[fold] = compute(outside, fold, keys, times)
+    # Pool rows are encoded leave-one-row-out of the allowed outer pool only.
+    # Non-pool rows (validation/audit) use the full pool, never their own y.
+    out[pool] = compute(pool, pool, keys, times, leave_self_out=True)
     holdout = np.setdiff1d(np.arange(len(train)), pool)
     if len(holdout):
         out[holdout] = compute(pool, holdout, keys, times)

@@ -1615,3 +1615,48 @@ fold-моделей: сохраняет full-refit чемпиона. Канон�
 Финальный SHA256 a9bff8a8842933f863d963ff5a9676d1fd6986845f05efe6f88a16291f9f3c34.
 Это development на периоде4, не новый скор Boosters; T30_RESULTS.md и
 research/t30_evidence.json содержат доказательства/ограничения. Qwen не вызывался.
+
+## Сессия 028 — 2026-10-25 — T30: ревью сессии 027, LOO-фикс, временной ансамбль
+
+Клон main + feat/t30-research; окружение .venv312 (Python 3.12.15, пины
+numpy 1.26.4 / pandas 2.2.3 / sklearn 1.5.2 / catboost 1.2.8 / lightgbm 4.6.0
+/ xgboost 2.1.4; libomp из brew, вне исходников). Воспроизведено 231 passed,
+5 skipped (сессия 027).
+
+**Проверено (реальный код, не только фикстуры):** pool-изоляция панели
+(валидация - fit-only, refit - все строки, OOF - fit_rows фолда); forecast-
+сплит (Year_Factor-детект через универсальный оператор, test строго позже);
+v10-гипотеза libgomp - бандл удалён из сборщика по инструкции платформы,
+семейства деградируют честно через import-check.
+
+**Дефект найден и исправлен (panel_history.py):** inner-folds через
+array_split отсортированного пула схлопывали сущности с сгруппированными
+строками - fit-строки получали грубый prior вместо entity-среднего
+(синтетика: corr(feat,y) = -0.08 на fit vs +0.99 на valid, early stop на
+1-2 деревьях, пресеты +4 RMSE к baseline). Замена на точный
+leave-one-row-out: собственная строка исключена из среднего/std/prior и из
+построчной EB-силы (новая eb_strength_rows); policy-строка обновлена;
+тест inner-fold заменён на точный LOO-инвариант. Числа бенчей сессии 027
+получены до фикса - повторить bench_t30_temporal на официальных CSV.
+
+**Реализовано (то, что осталось открытым):** временной ансамбль
+(temporal_ensemble.py + режим forecast_member в tabular.py): чемпионы
+переобучаются на всём development с фиксированными итерациями, взвешиваются
+по ошибке на нетронутом аудите, публикуются только при строгом улучшении на
+аудите; test-прогнозы - готовые full-refit candidate.csv участников.
+L1->L2 и regime-gated NNLS не реализованы (порядок приоритетов сохранён).
+
+**Проверено фактически:** 239 passed / 5 skipped / 95 subtests в .venv312;
+E2E синтетической forecast-задачи через production ZIP (solution.py task.md):
+forecast-сплит, LOO-панель (baseline 5.17 -> 2.94 -> 2.60), forecast-ансамбль
+с гейтом (single 1.94 vs ensemble 2.69 на аудите - корректно сохранён
+чемпион), валидный CSV, exit 0, API 0. Контрактные проверки на синтетике не
+доказывают качество на платформе.
+
+**Ограничения:** официальные CSV на этой машине отсутствуют - бенчи
+bench_t30_temporal/classification не перезапущены; Linux-проверка не
+выполнялась; нового сабмита нет; скор не менялся. Изменённые файлы:
+qwen_research/{panel_history,tabular,train,platform_entry}.py,
+qwen_research/temporal_ensemble.py (новый), build_solution.py, tests/
+(test_temporal_ensemble.py новый, test_t30_panel.py уточнён), T30_RESULTS.md,
+PLATFORM.md, HANDOFF_T30.md, TASKS.md.
