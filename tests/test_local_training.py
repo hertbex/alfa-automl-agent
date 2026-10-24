@@ -129,7 +129,7 @@ class NoProviderEnvTests(unittest.TestCase):
             with patch.dict(os.environ, cleaned, clear=True):
                 code = train_main(["--data", str(root), "--target", "target",
                                    "--task-type", "regression", "--seconds", "900",
-                                   "--max-experiments", "6", "--threads", "8",
+                                   "--max-experiments", "7", "--threads", "8",
                                    "--output", str(root / "runs"),
                                    "--published-output", str(root / "submission.csv"),
                                    "--skip-audit"])

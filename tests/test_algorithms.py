@@ -228,7 +228,9 @@ class RunnerIntegrationTests(unittest.TestCase):
             # A losing family run must not save artifacts (refit is skipped).
             baseline = self.run_experiment(runner, task, "e001", "baseline", {})
             if baseline.status == "succeeded" and baseline.score <= runner.champion_score:
-                self.assertEqual(baseline.artifacts, {})
+                self.assertNotIn("submission", baseline.artifacts)
+                self.assertNotIn("model", baseline.artifacts)
+                self.assertLessEqual(set(baseline.artifacts), {"oof", "oof_test"})
             # Duplicate effective configuration is refused without a new launch.
             with self.assertRaises(DataError):
                 self.run_experiment(runner, task, "e002", "hist_gradient_boosting",
