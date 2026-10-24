@@ -92,6 +92,58 @@ class RegistryContractTests(unittest.TestCase):
                 self.assertIn(key, schema["bounds"])
 
 
+class RobustLossTests(unittest.TestCase):
+    """Huber/Quantile training-loss options: regression-gated and bounded."""
+
+    ROBUST_FAMILIES = ("catboost", "lightgbm", "xgboost")
+    PLAIN_FAMILIES = ("hist_gradient_boosting", "random_forest", "linear", "mlp_torch")
+
+    def test_options_validate_for_regression_only(self):
+        for name in self.ROBUST_FAMILIES:
+            if name not in AVAILABLE:
+                continue
+            config = validate_parameters(name, {"robust_loss": "huber",
+                                                "robust_delta": 1.5}, "regression")
+            self.assertEqual((config["robust_loss"], config["robust_delta"]), ("huber", 1.5))
+            config = validate_parameters(name, {"robust_loss": "quantile",
+                                                "quantile_alpha": 0.4}, "regression")
+            self.assertEqual((config["robust_loss"], config["quantile_alpha"]), ("quantile", 0.4))
+            with self.assertRaises(AlgorithmError):
+                validate_parameters(name, {"robust_loss": "huber"}, "classification")
+            with self.assertRaises(AlgorithmError):
+                validate_parameters(name, {"robust_delta": 1.0}, "classification")
+            with self.assertRaises(AlgorithmError):
+                validate_parameters(name, {"robust_loss": "laplace"}, "regression")
+            with self.assertRaises(AlgorithmError):
+                validate_parameters(name, {"robust_delta": 9.0}, "regression")
+            with self.assertRaises(AlgorithmError):
+                validate_parameters(name, {"robust_delta": 0.01}, "regression")
+            with self.assertRaises(AlgorithmError):
+                validate_parameters(name, {"robust_loss": "quantile",
+                                           "quantile_alpha": 0.01}, "regression")
+            with self.assertRaises(AlgorithmError):
+                validate_parameters(name, {"robust_loss": "quantile",
+                                           "quantile_alpha": 0.99}, "regression")
+
+    def test_plain_families_reject_robust_options(self):
+        for name in self.PLAIN_FAMILIES:
+            if name not in AVAILABLE:
+                continue
+            with self.assertRaises(AlgorithmError):
+                validate_parameters(name, {"robust_loss": "huber"}, "regression")
+
+    def test_schemas_expose_robust_options_for_boosting_families_only(self):
+        schemas = algorithm_schemas()
+        for name in self.ROBUST_FAMILIES:
+            if name not in AVAILABLE:
+                continue
+            for option in ("robust_loss", "robust_delta", "quantile_alpha"):
+                self.assertIn(option, schemas[name]["options"])
+        for name in self.PLAIN_FAMILIES:
+            for option in ("robust_loss", "robust_delta", "quantile_alpha"):
+                self.assertNotIn(option, schemas[name]["options"])
+
+
 class FamilyTrainingTests(unittest.TestCase):
     def setUp(self):
         import numpy as np
@@ -145,6 +197,15 @@ class FamilyTrainingTests(unittest.TestCase):
                    learning_rate=0.1, min_child_samples=5)
         self.check("lightgbm", "classification", 1, n_estimators=60, num_leaves=8,
                    learning_rate=0.1, min_child_samples=5, class_weighting="sqrt")
+
+    def test_robust_loss_objectives_train_and_predict(self):
+        if "lightgbm" in AVAILABLE:
+            self.check("lightgbm", "regression", 1, n_estimators=60, num_leaves=8,
+                       learning_rate=0.1, min_child_samples=5,
+                       robust_loss="huber", robust_delta=1.2)
+        if "xgboost" in AVAILABLE:
+            self.check("xgboost", "regression", 1, n_estimators=40, max_depth=3,
+                       learning_rate=0.2, robust_loss="quantile", quantile_alpha=0.5)
 
     def test_xgboost(self):
         if "xgboost" not in AVAILABLE:
@@ -281,6 +342,29 @@ class RunnerIntegrationTests(unittest.TestCase):
                                     root / "sample_submission.csv", root / "reloaded.csv",
                                     threads=2)
             self.assertEqual(outcome["source"], "saved_real_catboost_model")
+
+    def test_end_to_end_catboost_robust_loss(self):
+        if "catboost" not in AVAILABLE:
+            self.skipTest("catboost unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frames(root, classification=False)
+            config = prepared(root, "regression")
+            task = self.task_spec("regression", config["validation_id"], "RMSE")
+            runner = TabularRunner(root / "config.json", root / "experiments", threads=2)
+            # The option keys must map to a CatBoost loss_function, never reach
+            # the constructor; OOF folds refit with the same robust loss.
+            result = self.run_experiment(runner, task, "e000", "catboost",
+                                         {"iterations": 60, "depth": 4, "learning_rate": 0.2,
+                                          "l2_leaf_reg": 3.0, "robust_loss": "huber",
+                                          "robust_delta": 1.0})
+            self.assertEqual(result.status, "succeeded", result.error)
+            self.assertEqual(result.diagnostics["oof"]["status"], "saved",
+                             result.diagnostics.get("oof"))
+            metadata = json.loads(Path(result.artifacts["metadata"]).read_text(encoding="utf-8"))
+            self.assertEqual(metadata["parameters"]["loss_function"], "Huber:delta=1.0")
+            self.assertEqual(metadata["audit_parameters"]["loss_function"], "Huber:delta=1.0")
+            self.assertTrue(Path(result.artifacts["model"]).name == "model.cbm")
 
 
 if __name__ == "__main__":

@@ -404,9 +404,21 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             parameters.update(thread_count=threads, random_seed=config["seed"],
                               allow_writing_files=False, verbose=False)
             if kind == "regression":
-                # Match the training loss to the recorded target metric.
-                parameters["loss_function"] = "MAE" if metric_name == "MAE" else "RMSE"
+                # An explicit robust loss overrides metric matching; the option
+                # keys themselves must never reach the CatBoost constructor.
+                robust_loss = parameters.pop("robust_loss", None)
+                robust_delta = float(parameters.pop("robust_delta", 0.9) or 0.9)
+                quantile_alpha = float(parameters.pop("quantile_alpha", 0.5) or 0.5)
+                if robust_loss == "huber":
+                    parameters["loss_function"] = f"Huber:delta={robust_delta}"
+                elif robust_loss == "quantile":
+                    parameters["loss_function"] = f"Quantile:alpha={quantile_alpha}"
+                else:
+                    # Match the training loss to the recorded target metric.
+                    parameters["loss_function"] = "MAE" if metric_name == "MAE" else "RMSE"
             else:
+                for robust_key in ("robust_loss", "robust_delta", "quantile_alpha"):
+                    parameters.pop(robust_key, None)
                 parameters["loss_function"] = "Logloss" if y.nunique() == 2 else "MultiClass"
                 if optimize_macro_f1:
                     parameters["eval_metric"] = "TotalF1:average=Macro;use_weights=false"

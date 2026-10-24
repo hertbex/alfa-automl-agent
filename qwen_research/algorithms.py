@@ -27,6 +27,12 @@ _OPTIONS = {
                            "bounds": (0.0, 1.0)},
     "target_winsor_q": {"task_types": ("regression",),
                         "bounds": (0.9, 1.0)},
+    "robust_loss": {"task_types": ("regression",),
+                    "values": (None, "huber", "quantile")},
+    "robust_delta": {"task_types": ("regression",),
+                     "bounds": (0.05, 5.0)},
+    "quantile_alpha": {"task_types": ("regression",),
+                       "bounds": (0.1, 0.9)},
     "feature_blocks": {"task_types": ("regression", "classification"),
                        "items": ("symmetric_pairs", "panel_target_stats",
                                  "group_numeric_stats", "missing_group_stats",
@@ -47,7 +53,8 @@ FAMILIES = {
                    "random_strength": (0., 10., float), "bagging_temperature": (0., 5., float),
                    "rsm": (0.5, 1., float), "border_count": (32, 254, int)},
         "required": ("iterations", "depth", "learning_rate", "l2_leaf_reg"),
-        "options": ("auto_class_weights", "class_weight_power")},
+        "options": ("auto_class_weights", "class_weight_power",
+                    "robust_loss", "robust_delta", "quantile_alpha")},
     "lightgbm": {
         "library": "lightgbm", "task_types": ("regression", "classification"),
         "iterations_key": "n_estimators",
@@ -58,7 +65,8 @@ FAMILIES = {
                    "feature_fraction": (0.5, 1.0, float), "bagging_fraction": (0.5, 1.0, float),
                    "reg_lambda": (0.0, 100.0, float)},
         "required": ("n_estimators", "num_leaves", "learning_rate", "min_child_samples"),
-        "options": ("class_weighting", "class_weight_power")},
+        "options": ("class_weighting", "class_weight_power",
+                    "robust_loss", "robust_delta", "quantile_alpha")},
     "xgboost": {
         "library": "xgboost", "task_types": ("regression", "classification"),
         "iterations_key": "n_estimators",
@@ -69,7 +77,7 @@ FAMILIES = {
                    "colsample_bytree": (0.5, 1.0, float), "reg_lambda": (0.0, 100.0, float),
                    "min_child_weight": (1, 50, int)},
         "required": ("n_estimators", "max_depth", "learning_rate"),
-        "options": ("class_weight_power",)},
+        "options": ("class_weight_power", "robust_loss", "robust_delta", "quantile_alpha")},
     "hist_gradient_boosting": {
         "library": "sklearn", "task_types": ("regression", "classification"),
         "iterations_key": "max_iter",
@@ -341,6 +349,16 @@ def _fit_lightgbm(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macr
     for key in ("feature_fraction", "bagging_fraction", "reg_lambda"):
         if key in params:
             common[key] = params[key]
+    if kind == "regression":
+        # Robust objectives for heavy right tails; delta/alpha come from the
+        # validated contract and map to LightGBM's own objective parameters.
+        loss = params.get("robust_loss")
+        if loss == "huber":
+            common["objective"] = "huber"
+            common["alpha"] = float(params.get("robust_delta", 0.9))
+        elif loss == "quantile":
+            common["objective"] = "quantile"
+            common["alpha"] = float(params.get("quantile_alpha", 0.5))
     constructor = lgb.LGBMRegressor if kind == "regression" else lgb.LGBMClassifier
     if kind == "classification":
         common["class_weight"] = weights
@@ -365,6 +383,16 @@ def _fit_xgboost(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macro
             common[key] = params[key]
     if xva is not None:
         common["early_stopping_rounds"] = 80
+    if kind == "regression":
+        # Robust objectives for heavy right tails, mirroring the CatBoost and
+        # LightGBM robust_loss option on xgboost's own objective names.
+        loss = params.get("robust_loss")
+        if loss == "huber":
+            common["objective"] = "reg:pseudohubererror"
+            common["huber_slope"] = float(params.get("robust_delta", 1.0))
+        elif loss == "quantile":
+            common["objective"] = "reg:quantileerror"
+            common["quantile_alpha"] = float(params.get("quantile_alpha", 0.5))
     # Recent xgboost releases require numeric class indices; encode and restore.
     classes = None
     if kind == "classification":
