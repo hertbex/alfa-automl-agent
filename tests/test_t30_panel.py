@@ -53,6 +53,12 @@ class PanelHistoryTests(unittest.TestCase):
         cols=[v for v in a if v.startswith('entity_v2__') and v not in
               ('entity_v2__mean','entity_v2__std','entity_v2__count')]
         pd.testing.assert_frame_equal(a[cols],b[cols])
+    def test_statistics_pool_order_does_not_change_features(self):
+        x,y,c=self.fixture();xt=x.iloc[:3].copy().reset_index(drop=True)
+        a,b,_=add_panel_history(x,xt,y,c)
+        c['train_indices']=list(reversed(c['train_indices']))
+        aa,bb,_=add_panel_history(x,xt,y,c)
+        pd.testing.assert_frame_equal(a,aa);pd.testing.assert_frame_equal(b,bb)
     def test_key_parts_cannot_collide_on_delimiters(self):
         x=pd.DataFrame({'one':['a|b','a'], 'two':['c','b|c']})
         self.assertEqual(key_for(x,[],None).nunique(),2)
