@@ -36,6 +36,17 @@ def platform_reserve(seconds):
     return min(900., max(120., seconds / 12.))
 
 
+def resolve_curriculum(cli_value):
+    """T24: curriculum presets stay ON unless explicitly disabled.
+
+    Precedence: the --curriculum flag, then the AUTOML_CURRICULUM
+    environment variable, then "on". Only the exact value "off" disables
+    the queue, so platform behaviour is unchanged by default.
+    """
+    value = (cli_value or os.environ.get("AUTOML_CURRICULUM") or "on").strip().lower()
+    return value != "off"
+
+
 def _collect_oof_candidates(experiments_root, publications):
     """Every successful experiment with OOF artifacts, champions excluded.
 
@@ -86,6 +97,9 @@ def main(argv=None):
     parser.add_argument("--skip-audit", action="store_true")
     parser.add_argument("--adaptive-baseline", action="store_true")
     parser.add_argument("--panel-research-v2", action="store_true", help="Opt-in measured forecast-period panel policy")
+    parser.add_argument("--curriculum", choices=("on", "off"), default=None,
+                        help="T24: serve deterministic curriculum presets first (default on); "
+                             "'off' runs live-LLM-only research (env AUTOML_CURRICULUM=off works too)")
     args = parser.parse_args(argv)
     if (not math.isfinite(args.seconds) or not 120 <= args.seconds <= 10800
             or not 1 <= args.max_experiments <= 30 or not 1 <= args.threads <= 8
@@ -211,7 +225,8 @@ def main(argv=None):
         except BrokenPipeError:
             pass
     planner = CurriculumPlanner(QwenPlanner.from_env(), task_type=args.task_type,
-                                allowed=allowed)
+                                allowed=allowed, enabled=resolve_curriculum(
+                                    getattr(args, "curriculum", None)))
     orchestrator = (os.environ.get("ORCHESTRATOR") or "controller").strip().lower()
     if orchestrator == "graph":
         # T18 opt-in: the StateGraph re-expression of the same research loop.

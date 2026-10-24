@@ -30,6 +30,10 @@ both remaining time and constraints.max_experiment_seconds. Full-data refitting
 is included when diagnostics.full_refit_performed=true. Nonimproving trials skip
 refitting, so allow extra time if a new configuration improves. Cached retrieval
 time is not training time.
+The algorithm schemas list measured levers: feature_blocks (panel/pair/group
+feature families), class-weight options and the robust-loss options for
+regression. Prefer hypotheses that use, combine or ablate these levers over
+repeating configurations that already ran (recent_experiments records them).
 Avoid increasing depth and iterations beyond the time budget; prefer a cheaper
 meaningful change or stop when there is no time for another complete experiment.
 If code is appropriate, feature_code is a complete Python module defining
@@ -224,12 +228,16 @@ class CurriculumPlanner:
 
     Repair feedback and everything after the queue goes to the wrapped
     QwenPlanner unchanged; the controller's duplicate guard still applies.
+    T24: pass enabled=False (or set AUTOML_CURRICULUM=off in train.py) to
+    run live-LLM-only research - no preset is served or counted, and the
+    wrapped planner is consulted from the first experiment.
     """
 
-    def __init__(self, inner: QwenPlanner, *, task_type: str, allowed):
+    def __init__(self, inner: QwenPlanner, *, task_type: str, allowed, enabled=True):
         self.inner = inner
         self.redactor = inner.redactor
-        self._queue = build_curriculum(task_type, allowed)
+        self.enabled = bool(enabled)
+        self._queue = build_curriculum(task_type, allowed) if self.enabled else []
 
     def usage(self) -> Dict[str, Any]:
         return self.inner.usage()
