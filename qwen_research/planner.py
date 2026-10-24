@@ -163,6 +163,10 @@ def build_curriculum(task_type: str, allowed) -> list:
         # capacity-first variant scored 1350.859, so the block presets return
         # despite the local dev ablation (41.76 vs 41.65 RMSE) - the hidden
         # test set and champion dynamics favor them.
+        # Pinned-env benches (2026-10-24, = platform libs): with entity-v2 +
+        # the within-entity std statistic catboost/lightgbm/xgboost all land
+        # at RMSE 36.2-36.5; the log_target variant measured 38.14 (worse by
+        # +1.7) and is dropped - Qwen can still propose it via the schema.
         "regression": [
             ("catboost", {"iterations": 2000, "depth": 8, "learning_rate": 0.05,
                           "l2_leaf_reg": 3.0, "add_missing_count": True,
@@ -170,9 +174,6 @@ def build_curriculum(task_type: str, allowed) -> list:
             ("lightgbm", {"n_estimators": 3000, "num_leaves": 127, "learning_rate": 0.03,
                           "min_child_samples": 20, "feature_fraction": 0.7,
                           "bagging_fraction": 0.8, "reg_lambda": 5.0,
-                          "feature_blocks": _ALL_BLOCKS}),
-            ("catboost", {"iterations": 2000, "depth": 8, "learning_rate": 0.05,
-                          "l2_leaf_reg": 3.0, "log_target": True,
                           "feature_blocks": _ALL_BLOCKS}),
             ("xgboost", {"n_estimators": 2000, "max_depth": 8, "learning_rate": 0.04,
                          "subsample": 0.8, "colsample_bytree": 0.7,

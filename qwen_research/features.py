@@ -93,7 +93,9 @@ def detect_time_column(frame: pd.DataFrame) -> Optional[str]:
 def _round_significant(values: pd.Series, digits: int = 3) -> pd.Series:
     """Round to `digits` significant digits so identical sources match exactly."""
     numeric = pd.to_numeric(values, errors="coerce")
-    magnitude = np.nan_to_num(np.floor(np.log10(np.abs(numeric).clip(lower=1e-12))))
+    magnitude = np.floor(np.log10(np.abs(numeric).clip(lower=1e-12)))
+    # Guard both overflow directions for extreme/inf values before the power.
+    magnitude = np.clip(np.nan_to_num(magnitude, nan=0.0), -30.0, 30.0)
     factor = 10.0 ** (digits - 1 - magnitude)
     return (numeric * factor).round() / factor
 

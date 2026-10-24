@@ -55,7 +55,9 @@ mkdir -p "${OUT_DIR}"
 log "stage=${STAGE_DIR} image=${IMAGE} budget=${SECONDS_BUDGET}s experiments=${MAX_EXPERIMENTS}"
 log "logs -> ${OUT_DIR}"
 
-STAGE_ABS="$(cd "${STAGE_DIR}" && pwd)"
+# pwd -W yields a Windows-style path under Git Bash (needed for the volume
+# mount); on real Linux it fails and the plain POSIX pwd is used instead.
+STAGE_ABS="$(cd "${STAGE_DIR}" && (pwd -W 2>/dev/null || pwd))"
 
 overall=0
 
@@ -78,8 +80,6 @@ for task in "${TASK_DIRS[@]}"; do
 import platform, sys
 print('python', platform.python_version())
 print('platform', platform.platform())
-import pandas, numpy
-print('pandas', pandas.__version__, 'numpy', numpy.__version__)
 PY
             echo '--- installing pinned requirements from the ZIP'
             python -m pip install --no-cache-dir -r /work/v8-flat/requirements.txt
