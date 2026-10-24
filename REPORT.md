@@ -1616,6 +1616,30 @@ fold-моделей: сохраняет full-refit чемпиона. Канон�
 Это development на периоде4, не новый скор Boosters; T30_RESULTS.md и
 research/t30_evidence.json содержат доказательства/ограничения. Qwen не вызывался.
 
+## Сессия 029 — 2026-10-24 — мэрдж feat/t30-research в main и сборка архива
+
+Клон репозитория; main на f6b8965, ветка feat/t30-research на 4f756bb
+(8 коммитов, merge-base = tip main, мэрдж fast-forward без конфликтов).
+
+**Ревью диффа (22 файла, +2067/−58):** код-ревью build_solution.py
+(исключён бандл libgomp, добавлен флаг panel_research_v2), features.py
+(v2-блоки, statistics pool), tabular.py (forecast-сплит, train_folds,
+forecast_member), train.py (audit-gated ансамбль), temporal_ensemble.py и
+panel_history.py (новые). Скан на секреты (api key/token/password/http) —
+чисто. build_submission.sh: только git-tracked файлы, три уровня защиты от утечек,
+верификация готового архива.
+
+**Проверено фактически:** в чистом Windows-окружении (без venv репозитория)
+113 тестов unittest — 11 ошибок только ModuleNotFoundError (pandas и др.).
+После установки pandas/numpy/scikit-learn/psutil: 36 тестов
+(test_t30_panel, test_temporal_ensemble, test_validation_isolation) —
+34 passed / 1 skipped, 2 падения только из-за отсутствия catboost
+(тяжёлые ML-зависимости не устанавливались). Код-тесты мэрджа проходят.
+
+**Выполнено:** слияние ветки; сборка vers_otprav.zip на рабочий стол
+через build_submission.sh (Git Bash). Ограничения: полный тест-прогон с
+catboost/lightgbm/xgboost не выполнялся; push не делался.
+
 ## Сессия 028 — 2026-10-25 — T30: ревью сессии 027, LOO-фикс, временной ансамбль
 
 Клон main + feat/t30-research; окружение .venv312 (Python 3.12.15, пины
