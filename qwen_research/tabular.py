@@ -347,6 +347,13 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                               if kind == "classification" else 0.0)
         target_winsor_q = (float(parameters.pop("target_winsor_q", 0.0) or 0.0)
                            if kind == "regression" else 0.0)
+        panel_two_stage = (bool(parameters.pop("panel_two_stage", False))
+                           if kind == "regression" else False)
+        classification_two_stage = (bool(parameters.pop("classification_two_stage", False))
+                                    if kind == "classification" else False)
+        if panel_two_stage and (log_target or target_winsor_q > 0.0):
+            raise DataError("panel_two_stage cannot be combined with target "
+                            "transforms (log_target, target_winsor_q)")
         if add_missing:
             if "__automl_missing_count" in x:
                 raise DataError("Reserved generated feature name already exists")
@@ -398,7 +405,41 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
         if class_weight_power > 0.0 and kind == "classification":
             from .algorithms import power_class_weights
             sample_weights = power_class_weights(labels.iloc[fit], class_weight_power)
-        if algorithm == CATBOOST_ALGORITHM:
+        f0 = None
+        f0_test = None
+        two_stage_info = None
+        if panel_two_stage:
+            # Hybrid init score: EB target prior where entity history exists,
+            # an L1 GBDT (target-free columns, out-of-fold inside the pool)
+            # where it does not. The main model trains on the residuals.
+            from .two_stage import hybrid_init_scores
+            f0, f0_test, two_stage_info = hybrid_init_scores(
+                x, xt, labels,
+                statistics_pool if statistics_pool is not None else fit,
+                algorithm, parameters, cat, threads=threads, seed=config["seed"])
+            if not two_stage_info.get("active"):
+                f0 = f0_test = None
+        if f0 is not None:
+            labels = labels - pd.Series(f0, index=labels.index)
+        two_stage_classifier = None
+        two_stage_classification_info = None
+        if classification_two_stage:
+            from .two_stage import TwoStageClassifier
+            candidate = TwoStageClassifier(
+                algorithm, parameters, x, labels, fit,
+                None if mode in ("audit", "forecast_member") else valid, cat,
+                threads=threads, seed=config["seed"],
+                optimize_macro_f1=optimize_macro_f1,
+                class_weight_power=class_weight_power, classes=classes)
+            two_stage_classification_info = candidate.info
+            two_stage_classifier = candidate if candidate.info.get("active") else None
+        if two_stage_classifier is not None:
+            probabilities = two_stage_classifier.predict_rows(x, valid)
+            prediction = np.asarray([classes[position] for position in probabilities.argmax(axis=1)])
+            best_iterations = two_stage_classifier.total_iterations
+            source = "real_two_stage_classification"
+            prep = None
+        elif algorithm == CATBOOST_ALGORITHM:
             from catboost import CatBoostClassifier, CatBoostRegressor
             constructor = CatBoostRegressor if kind == "regression" else CatBoostClassifier
             parameters.update(thread_count=threads, random_seed=config["seed"],
@@ -425,6 +466,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 prediction = np.asarray([classes[position] for position in probabilities.argmax(axis=1)])
             else:
                 prediction = model.predict(x.iloc[valid]).reshape(-1).astype("float64")
+                if f0 is not None:
+                    prediction = prediction + f0[np.asarray(valid, dtype=int)]
                 probabilities = None
             best_iterations = int(model.tree_count_)
             source = "real_catboost_training"
@@ -444,6 +487,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 prediction = np.asarray([classes[position] for position in probabilities.argmax(axis=1)])
             else:
                 prediction = predict_family(algorithm, kind, model, valid_matrix).reshape(-1)
+                if f0 is not None:
+                    prediction = prediction + f0[np.asarray(valid, dtype=int)]
                 probabilities = None
             source = "real_" + algorithm + "_training"
         if kind == "regression" and log_target:
@@ -477,7 +522,9 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                        "metric": metric_name, "feature_blocks": feature_info,
                        "class_weight_power": class_weight_power or None,
                        "calibration": calibration_info,
-                       "target_winsor": winsor_info}
+                       "target_winsor": winsor_info,
+                        "two_stage": two_stage_info,
+                        "two_stage_classification": two_stage_classification_info}
         if kind == "classification":
             from sklearn.metrics import accuracy_score
             diagnostics.update(accuracy=float(accuracy_score(y.iloc[valid], prediction)),
@@ -495,6 +542,20 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 from .features import build_feature_frame
                 refit_config = dict(config, feature_statistics_indices=list(range(len(y))))
                 x, xt, _ = build_feature_frame(raw_feature_x, raw_feature_xt, y, refit_config, feature_blocks)
+            if f0 is not None:
+                # The full refit re-anchors F0 on the complete training pool:
+                # warm rows take the leave-one-row-out EB column of the rebuilt
+                # frame, cold rows a pool-fit L1, so the champion's residual
+                # target stays consistent with its own init score.
+                from .two_stage import hybrid_init_scores
+                f0_full, f0_test, refit_stage = hybrid_init_scores(
+                    x, xt, y, list(range(len(y))), algorithm, parameters, cat,
+                    threads=threads, seed=config["seed"])
+                labels = y - pd.Series(f0_full, index=y.index)
+                two_stage_info["refit"] = {
+                    "l1_iterations": refit_stage.get("l1_iterations"),
+                    "warm_train_rows": refit_stage.get("warm_train_rows"),
+                    "warm_test_rows": refit_stage.get("warm_test_rows")}
             atomic_json(directory / "progress.json", {"stage": "refitting_full_train", "validation_score": score,
                                                       "elapsed_s": time.monotonic() - started})
             test_prediction = None
@@ -503,7 +564,11 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             if class_weight_power > 0.0 and kind == "classification":
                 from .algorithms import power_class_weights
                 full_weights = power_class_weights(labels, class_weight_power)
-            if algorithm == CATBOOST_ALGORITHM:
+            if two_stage_classifier is not None:
+                refit_parameters = dict(parameters)
+                refit_parameters["classification_two_stage"] = True
+                test_probabilities = two_stage_classifier.refit_full(x, labels, xt)
+            elif algorithm == CATBOOST_ALGORITHM:
                 parameters["iterations"] = best_iterations
                 refit_parameters = dict(parameters)
                 final_model = constructor(**parameters)
@@ -515,6 +580,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                         raw_matrix, [str(value) for value in final_model.classes_], classes)
                 else:
                     test_prediction = final_model.predict(xt).reshape(-1).astype("float64")
+                    if f0_test is not None:
+                        test_prediction = test_prediction + f0_test
             else:
                 refit_parameters = dict(parameters)
                 iterations_key = ALGORITHM_FAMILIES[algorithm]["iterations_key"]
@@ -531,6 +598,10 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                     test_probabilities = align_probability_matrix(test_probabilities, model_classes, classes)
                 else:
                     test_prediction = predict_family(algorithm, kind, final_model, full_matrix).reshape(-1)
+                    if f0_test is not None:
+                        test_prediction = test_prediction + f0_test
+            if panel_two_stage and refit_parameters is not None:
+                refit_parameters["panel_two_stage"] = True
             if kind == "regression" and log_target:
                 test_prediction = np.expm1(test_prediction)
             if calibration_info is not None and test_probabilities is not None:
@@ -564,13 +635,14 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 classes=classes if kind == "classification" else None)
             csv_path = directory / "candidate.csv"
             sample.to_csv(csv_path, index=False)
-            if algorithm == CATBOOST_ALGORITHM:
+            if algorithm == CATBOOST_ALGORITHM and two_stage_classifier is None:
                 model_path = directory / "model.cbm"
                 final_model.save_model(str(model_path))
             else:
                 model_path = directory / "model.joblib"
                 save_model_bundle(model_path, algorithm=algorithm, task_type=kind,
-                    prep=prep_full, model=final_model,
+                    prep=prep_full if two_stage_classifier is None else None,
+                    model=final_model if two_stage_classifier is None else two_stage_classifier,
                     classes=classes if kind == "classification" else None,
                     feature_columns=list(x.columns), categorical_columns=cat,
                     log_target=log_target, add_missing_count=add_missing)
@@ -595,6 +667,10 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 "class_weight_power": class_weight_power or None,
                 "calibration": calibration_info,
                 "target_winsor": winsor_info,
+                "panel_two_stage": panel_two_stage or None,
+                "classification_two_stage": classification_two_stage or None,
+                "two_stage": two_stage_info,
+                "two_stage_classification": two_stage_classification_info,
                 "classes": classes if kind == "classification" else None,
                 "data_fingerprint": config.get("data_fingerprint") or data_fingerprint(config["data_directory"])})
             artifacts = {"submission": str(csv_path.resolve()), "model": str(model_path.resolve()),
@@ -634,10 +710,13 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 if best_iterations and iterations_key:
                     oof_parameters[iterations_key] = best_iterations
             _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes,
-                                needs_probabilities, optimize_macro_f1, x, xt, y, labels, cat,
+                                needs_probabilities, optimize_macro_f1, x, xt, y,
+                                y if f0 is not None else labels, cat,
                                 threads, log_target, oof_parameters, artifacts, diagnostics,
                                 class_weight_power=class_weight_power,
-                                raw_features=(raw_feature_x, raw_feature_xt), feature_blocks=feature_blocks)
+                                raw_features=(raw_feature_x, raw_feature_xt), feature_blocks=feature_blocks,
+                                two_stage_regression=f0 is not None,
+                                two_stage_classification=two_stage_classifier is not None)
             atomic_json(directory / "worker-result.json", {"status": "succeeded", "score": score,
                 "duration_s": time.monotonic() - started, "diagnostics": diagnostics,
                 "artifacts": artifacts, "evaluation": "development_validation"})
@@ -651,7 +730,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
 def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes,
                         needs_probabilities, optimize_macro_f1, x, xt, y, labels, cat,
                         threads, log_target, fold_parameters, artifacts, diagnostics,
-                        class_weight_power=0.0, raw_features=None, feature_blocks=()):
+                        class_weight_power=0.0, raw_features=None, feature_blocks=(),
+                        two_stage_regression=False, two_stage_classification=False):
     """Train the fixed OOF folds once for a champion experiment; never fatal.
 
     Each fold model sees only its own training rows, and its out-of-fold
@@ -702,10 +782,34 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
             if class_weight_power > 0.0 and kind == "classification":
                 from .algorithms import power_class_weights
                 fold_weights = power_class_weights(labels.iloc[fit_rows], class_weight_power)
-            if algorithm == CATBOOST_ALGORITHM:
+            fold_labels = labels
+            fold_f0_train = fold_f0_test = None
+            if two_stage_regression and kind == "regression":
+                from .two_stage import fold_init_scores
+                fold_f0_train, fold_f0_test, fold_stage = fold_init_scores(
+                    fold_x, fold_xt, labels, fit_rows, algorithm, parameters, cat,
+                    threads=threads, seed=config["seed"])
+                if fold_stage.get("active"):
+                    fold_labels = labels - pd.Series(fold_f0_train, index=labels.index)
+                else:
+                    fold_f0_train = fold_f0_test = None
+            fold_classifier = None
+            if two_stage_classification and kind == "classification":
+                from .two_stage import TwoStageClassifier
+                fold_classifier = TwoStageClassifier(
+                    algorithm, dict(parameters), fold_x, labels, fit_rows, eval_rows,
+                    cat, threads=threads, seed=config["seed"],
+                    optimize_macro_f1=optimize_macro_f1,
+                    class_weight_power=class_weight_power, classes=classes)
+                if not fold_classifier.info.get("active"):
+                    fold_classifier = None
+            if fold_classifier is not None:
+                matrix = fold_classifier.predict_rows(fold_x, eval_rows)
+                test_matrix = fold_classifier._frame_probabilities(fold_xt)
+            elif algorithm == CATBOOST_ALGORITHM:
                 fold_model = constructor(**dict(parameters))
                 fold_kwargs = {"sample_weight": fold_weights} if fold_weights is not None else {}
-                fold_model.fit(fold_x.iloc[fit_rows], labels.iloc[fit_rows], cat_features=cat,
+                fold_model.fit(fold_x.iloc[fit_rows], fold_labels.iloc[fit_rows], cat_features=cat,
                                **fold_kwargs)
                 if kind == "classification":
                     matrix = align_probability_matrix(
@@ -719,7 +823,7 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
                     test_matrix = fold_model.predict(fold_xt).reshape(-1).astype("float64")
             else:
                 prep_fold, model_fold, _ = prepare_and_fit(
-                    algorithm, kind, dict(parameters), fold_x.iloc[fit_rows], labels.iloc[fit_rows],
+                    algorithm, kind, dict(parameters), fold_x.iloc[fit_rows], fold_labels.iloc[fit_rows],
                     None, None, fold_x, fold_xt, cat, threads=threads, seed=config["seed"],
                     optimize_macro_f1=optimize_macro_f1, sample_weight=fold_weights)
                 if kind == "classification":
@@ -734,6 +838,9 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
                                             prep_fold.transform(fold_x.iloc[eval_rows])).reshape(-1)
                     test_matrix = predict_family(algorithm, kind, model_fold,
                                                  prep_fold.transform(fold_xt)).reshape(-1)
+            if kind == "regression" and fold_f0_train is not None:
+                matrix = matrix + fold_f0_train[eval_rows]
+                test_matrix = test_matrix + fold_f0_test
             if kind == "regression" and log_target:
                 matrix = np.expm1(matrix)
                 test_matrix = np.expm1(test_matrix)
