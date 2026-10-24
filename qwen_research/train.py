@@ -210,12 +210,36 @@ def main(argv=None):
                   "seconds", round(result.duration_s, 2), flush=True)
         except BrokenPipeError:
             pass
-    summary = ResearchController(
-        CurriculumPlanner(QwenPlanner.from_env(), task_type=args.task_type,
-                          allowed=allowed),
-        runner, run_directory=run / "journals",
-        limits=limits, on_accept=accept,
-        on_baseline_failed=publish_fallback).run(task)
+    planner = CurriculumPlanner(QwenPlanner.from_env(), task_type=args.task_type,
+                                allowed=allowed)
+    orchestrator = (os.environ.get("ORCHESTRATOR") or "controller").strip().lower()
+    if orchestrator == "graph":
+        # T18 opt-in: the StateGraph re-expression of the same research loop.
+        # Same planner/runner/publisher objects and the same journal event
+        # contract; a champion published by the graph is indistinguishable
+        # downstream. The controller stays the default until this graduates.
+        from .controller import ResearchSummary
+        from .journal import Journal
+        from .mas_graph import run_research
+        journal = Journal(run / "journals", task.task_id, planner.redactor)
+        accepted = {"spec": None, "result": None}
+
+        def graph_publisher(spec, result):
+            accept(spec, result)
+            accepted["spec"], accepted["result"] = spec, result
+
+        raw = run_research(planner, runner, graph_publisher, journal, task=task,
+                           limits=limits)
+        summary = ResearchSummary(raw["run_directory"], raw["reason"],
+                                  raw["experiments"], raw["elapsed_s"],
+                                  accepted["spec"], accepted["result"],
+                                  raw["llm_usage"])
+    else:
+        summary = ResearchController(
+            planner,
+            runner, run_directory=run / "journals",
+            limits=limits, on_accept=accept,
+            on_baseline_failed=publish_fallback).run(task)
     # Final blending happens inside the remaining budget and before the audit;
     # it never trains and cannot corrupt the published submission on failure.
     blend = None
