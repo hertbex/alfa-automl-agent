@@ -1579,3 +1579,39 @@ v10 → v11(этапы A+B) → v12(этап C)). T30 записан в TASKS.md
 
 Дополнение из брифа для проверки: **колонка id не должна попадать в
 признаки** (утечка порядка генерации, UNSW) — проверить load_frames.
+
+## Сессия 027 — 2026-10-24 — T30, реализация и проверка гипотез
+
+Основа f6b8965; ветка feat/t30-research. Обзор main, REPORT, ANALYSIS,
+HANDOFF и research round2. В браузере проверены скоры v1/v3/v4/v6/v8/v9,
+место 88/192 и порог топ10 26.8385. Цель топ10 пока не достигнута.
+
+Реализованы A (точные ключи/healing/EB/иерархия), B (строго прошлые лаги),
+C (раздельные признаки классификации), fit-only + nested-fold защита,
+forecast-политика за флагом. Исправлены NumPy classes crash и temporal OOF.
+Сборщик исключает непереносимый бинарный libgomp. B/C и residual-probe
+отвергнуты по измерениям/перепроверке калибровки; в curriculum не включены.
+Подробности и первоисточники — T30_RESULTS.md, артефакты реальных бенчей
+будут в research/t30_evidence.json. Ключей/строк данных в отчёте нет.
+
+Проверки: Python3.12, пины ML-библиотек, 8 потоков; 230 passed/5 skipped,
+95 subtests. Официальная временная регрессия: A лучше контроля на периодах
+4 и 5; точные значения/ограничения в T30_RESULTS.md. Плоский ZIP на official
+regression через production entry: exit0, CSV22449, 82.702с, validation37.9522,
+API0, два эксперимента. Это smoke и development, не скор платформы.
+
+Изменены features.py, panel_history.py, algorithms.py, tabular.py, train.py,
+platform_entry.py, metrics.py, build_solution.py, тесты и документы T30.
+Ограничения: Linux-повтор/полный 3ч поиск/живой API/новая отправка не выполнены;
+полный L1→L2 остаётся открытым. Прогнозы research не подтверждены автоматически.
+
+
+### Дополнение сессии027 — финальная самопроверка и 3-family прогон
+
+Новый forecast-режим не публикует усреднение test-прогнозов ранних временных
+fold-моделей: сохраняет full-refit чемпиона. Канонизация порядка fit-пула,
+231 passed/5 skipped,95subtests. ZIP/official regression/max4/API0: exit0,
+81.666с,CSV22449,baseline44.5041,Cat37.9522,LGBM34.3639,XGB37.5907.
+Финальный SHA256 a9bff8a8842933f863d963ff5a9676d1fd6986845f05efe6f88a16291f9f3c34.
+Это development на периоде4, не новый скор Boosters; T30_RESULTS.md и
+research/t30_evidence.json содержат доказательства/ограничения. Qwen не вызывался.
