@@ -76,6 +76,9 @@ for task in "${TASK_DIRS[@]}"; do
         -w "/work/${task}" \
         "${IMAGE}" bash -c "
             set -euo pipefail
+            # lightgbm/xgboost need the OpenMP runtime which python:*-slim
+            # images do not ship; install it before pip.
+            apt-get update -qq && apt-get install -y -qq libgomp1 >/dev/null
             python - <<'PY'
 import platform, sys
 print('python', platform.python_version())
