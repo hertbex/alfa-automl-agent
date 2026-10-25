@@ -1,0 +1,30 @@
+{
+  "code_base": "0f8fe45",
+  "parents": [
+    "3fd3bab",
+    "87393a8"
+  ],
+  "pytest": {
+    "passed": 295,
+    "skipped": 5,
+    "subtests": 100,
+    "seconds": 47.06
+  },
+  "regression_smoke": {
+    "exit_code": 0,
+    "rows": 22449,
+    "api_requests": 0,
+    "elapsed_s": 36.84,
+    "zip_sha256": "66f94fd317f32c11760a939dc2fbaad1d8a9ec5b4d1ce910097d812453fc00ff",
+    "archive_files": 29,
+    "both_build_flags": true,
+    "classification_flag_ignored_for_regression": true
+  },
+  "postprocess_default": false,
+  "classification_quality": "unconfirmed; rerun required after audit-mask correction",
+  "limitations": [
+    "macOS ARM pinned Python3.12; Linux not rerun",
+    "no new leaderboard score",
+    "new f1_bias classification production smoke not rerun"
+  ]
+}
