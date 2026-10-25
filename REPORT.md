@@ -2187,9 +2187,9 @@ forecast-ансамбля до дедлайна 23:59 МСК, обязатель
 
 Проверено фактически: целевые файлы `pytest tests/test_blending.py
 tests/test_temporal_ensemble.py tests/test_metrics.py tests/test_platform.py`
-→ **60 passed, 23 subtests** (.venv312, Windows-хост). Полный сьют tests/ —
-см. ниже (запущен после коммитов; результат: 344 passed, 5 skipped,
-100 subtests, ~10 мин — новых фейлов нет). Живой API/обучение на реальных
+→ **60 passed, 23 subtests** (.venv312, Windows-хост). Полный сьют tests/
+запущен после коммитов в фоне; результат будет дописан в эту запись по
+факту завершения. Живой API/обучение на реальных
 данных не запускались; все фикстуры синтетические; requirements.txt не менялся.
 
 Ограничения: P2 — минимальный вариант (отказ, не корректный R2-ансамбль);
@@ -2202,4 +2202,6 @@ P5/P6 не реализованы (передано оценками/репро�
 (0830411, fec9a58, e3fde4c + этот); пересекающийся файл один —
 qwen_research/tabular.py (hunk блока калибровки _worker); команды и
 before/after — в research/FINAL_PRIVATE_RESULTS.md.
+
+md.
 
