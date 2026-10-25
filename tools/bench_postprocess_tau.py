@@ -76,11 +76,24 @@ def macro_f1(truth, prediction, order):
                           zero_division=0))
 
 
+def index_hash(*arrays):
+    """Stable SHA256 over raw index/label arrays for split provenance."""
+    import hashlib
+    hasher = hashlib.sha256()
+    for array in arrays:
+        hasher.update(np.ascontiguousarray(np.asarray(array)).tobytes())
+        hasher.update(b"|")
+    return hasher.hexdigest()
+
+
 def run_seed(seed, args, x, xt, y, cat, order, out):
     from qwen_research import postprocessing as pp
     started = time.monotonic()
     dev, audit = stratified_split(y.to_numpy(), args.audit_fraction, seed)
     fold_ids = pp._stratified_folds(y.iloc[dev].to_numpy(), INNER_FOLDS, seed + 1)
+    # Full-length fold map: dev rows carry their inner fold id, audit rows -1.
+    fold_full = np.full(len(y), -1, dtype="int64")
+    fold_full[dev] = fold_ids
     oof = np.full((len(dev), len(order)), np.nan)
     for fold in range(INNER_FOLDS):
         fit_rows = dev[fold_ids != fold]
@@ -103,18 +116,25 @@ def run_seed(seed, args, x, xt, y, cat, order, out):
         results[method] = {"audit_macro_f1": macro_f1(truth_audit, labels, order),
                            "selection_macro_f1": policy.get("selection_macro_f1"),
                            "selection_macro_f1_raw": policy.get("selection_macro_f1_raw"),
-                           "tau": policy.get("tau", 0.0)}
-        if method in ("noop", "tau", "legacy_multipliers", "bias"):
+                           "tau": policy.get("tau", 0.0),
+                           "temperature": policy.get("temperature"),
+                           "delta": policy.get("delta")}
+        if method in ("noop", "tau", "legacy_multipliers", "bias", "f1_bias"):
             results[method]["per_class"] = pp.per_class_report(truth_audit, labels, order)
             results[method]["confusion"] = pp.confusion_matrix(truth_audit, labels, order)
     bundle = out / f"prediction_bundle_seed{seed}.npz"
-    np.savez(bundle, rows=audit.astype("int64"), fold_ids=fold_ids,
-             classes=np.asarray(order), prediction=audit_p)
+    np.savez(bundle, rows=audit.astype("int64"), dev=dev.astype("int64"),
+             fold_full=fold_full, classes=np.asarray(order), prediction=audit_p)
     manifest = {"role": "audit_raw_probabilities", "seed": seed,
                 "algorithm": args.algorithm, "parameters": BASE_PARAMETERS,
                 "class_weight_power": CLASS_WEIGHT_POWER,
                 "calibration_applied": False, "classes": order,
                 "n_development": int(len(dev)), "n_audit": int(len(audit)),
+                "n_features": int(x.shape[1]),
+                "split_sha256": {"dev": index_hash(dev), "audit": index_hash(audit),
+                                 "fold_full": index_hash(fold_full),
+                                 "y_dev": index_hash(y.iloc[dev].to_numpy().astype(str)),
+                                 "y_audit": index_hash(truth_audit)},
                 "duration_s": round(time.monotonic() - started, 2)}
     (out / f"manifest_seed{seed}.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -151,9 +171,11 @@ def main():
                "data_sha256_train": sha256(Path(args.data) / "train.csv"),
                "seeds": []}
     for run in runs:
-        summary["seeds"].append({"seed": run["seed"],
-                                 "results": run["results"],
-                                 "manifest": run["manifest"]})
+        per_seed = {"seed": run["seed"], "results": run["results"],
+                    "manifest": run["manifest"]}
+        summary["seeds"].append(per_seed)
+        (out / f"summary_seed{run['seed']}.json").write_text(
+            json.dumps(per_seed, indent=2) + "\n", encoding="utf-8")
     gates = []
     for run in runs:
         raw = run["results"]["noop"]["audit_macro_f1"]
