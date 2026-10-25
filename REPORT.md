@@ -2017,3 +2017,55 @@ python -m pytest tests/ -q
 - Не выполнены и не обещаются: новый leaderboard-score, 2750/top10, живой Qwen, трёхчасовой production прогон и Linux-parity для этой сборки. Эти проверки не подменяются локальными результатами.
 - CSV/модели/официальные данные не добавляются в git. Агрегированные результаты и split/data hashes — research/v14_regression_evidence.json. Локальные подробные логи — work/R1.log, R2.log, R3.log, v14-pytest.log, v14-smoke.log.
 - Отправлять именно dist/alfa-automl-v14.zip с указанным SHA; MANIFEST — dist/alfa-automl-v14.manifest.json.
+
+
+## Сессия 033 (GLM-2) — 2026-10-25 — Round 3 C: постобработка классификации
+
+Ветка feat/round3-c-postprocess от main 92e29a4; worktree round3-c; venv312
+с пинами. Официальные CSV найдены на хосте
+(Documents/Codex/.../work/data/classification), SHA256 train зафиксирован.
+
+C0: аудит вероятностных путей main — сырые P (валидация/OOF) отделены от
+уже умноженных на legacy-мультипликаторы (candidate.csv label-метрик, бленд);
+канонический порядок sorted(y.unique()); class_weight_power смягчает
+эффективный prior. Наши per-class P/R/F1 + confusion получены на
+audit-части официального train (summary.json в work/round3_c, в git только
+агрегаты в ROUND3_C_RESULTS.md). Чужие числа XGBoost не использовались.
+
+C1: qwen_research/postprocessing.py — fit_policy/predict_labels/
+transform_probabilities, методы noop/tau/bias/legacy_multipliers/
+temperature/bcts; контракты label и probability разделены; 13 новых тестов
+(tests/test_postprocessing.py) на контракты, JSON-roundtrip, детерминизм,
+неизвестные/NaN метки. Общие production-файлы не менялись.
+
+C2/C3/C4: tools/bench_postprocess_tau.py — полностью вложенный протокол
+(dev/audit сплиты seed 42 и 7; inner-OOF для выбора; нетронутый audit для
+оценки). Результат: tau-only и bounded bias НЕ проходят гейт против
+нынешней legacy-политики (legacy 0.65251/0.62896 против bias
+0.65231/0.60821 на seed 42/7; tau ≈ raw). Решение: production policy не
+меняется, отрицательный результат зафиксирован. Temperature/BCTS снижают
+NLL, label-решение не меняют (по контракту). EM (C5) не реализован —
+после бесполезного C4 по плану.
+
+Побочная находка: LightGBM без force_row_wise/deterministic выбирает
+алгоритм гистограмм по таймингу — результат зависит от истории fit'ов в
+процессе (seed 7 давал raw F1 0.553/0.593/0.606). Через
+algorithms._fit_lightgbm флаги не проходят (whitelist). В бенче модель
+фитится напрямую; integration note для GLM-1 в ROUND3_C_RESULTS.md.
+
+Проверено фактически: 13 passed новые тесты; полный сьют и контрольный
+детерминизм-прогон — см. ниже/финальные числа. Ограничения: один алгоритм
+(lightgbm-ветка), модель бенча без feature-блоков, оценка на audit-части
+официального train, не скрытый test.
+
+### Дополнение сессии 033 (вечер 25.10): f1_bias + детерминизм xgboost
+
+LightGBM-недетерминизм характеризован: малые масштабы стабильны, боевые
+зависят от истории процесса; force_row_wise/deterministic не помогли;
+XGBoost hist стабилен — рекомендация для A/B. f1_bias (обобщение legacy:
+log(P)/T+delta, фит на F1, сид из legacy) — первая политика лучше legacy:
++0.0063/+0.0001 на audit (seed 42/7), против raw +0.035/+0.027; интеграционные
+заметки переданы GLM-1 в ROUND3_C_RESULTS.md. Тестов 14 в модуле.
+
+## Сессия 25.10.2026 — аудит и интеграция веток
+Объединены 3fd3bab (регрессия) и 87393a8 (GLM opt-in). Исправлены task-local MacroF1 dispatch глобального флага, audit-mask np.empty→zeros, неверное чтение legacy F1, manifest flags и вводящий в заблуждение benchmark algorithm. Добавлены regression guards и независимый пересчёт F1. Старые C-метрики отмечены как требующие перепрогона; postprocess default OFF. Первые проверки: 17 passed; полный набор 294 passed/5 skipped и один environment-failure теста source archive из-за TMPDIR внутри Git. Повтор выполняется с внешним TMPDIR. Новое обучение качества/API не выполнялось.
