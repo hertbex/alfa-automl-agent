@@ -234,3 +234,16 @@ def test_real_forecast_worker_uses_nine_trees_and_keeps_feature_blocks(tmp_path)
     result = json.loads(results[0].read_text())
     assert result['diagnostics']['best_iterations'] == 9
     assert result['diagnostics']['feature_blocks']['requested_blocks'] == ['group_numeric_stats']
+
+
+def test_saved_classifier_replays_legacy_and_f1_policy_only_for_macro_f1():
+    from qwen_research.predict import _saved_label_predictions
+    p = np.array([[.6,.4],[.2,.8]])
+    classes = ['a','b']
+    meta = dict(metric='Macro F1',calibration=dict(multipliers={'a':1.,'b':2.}))
+    assert _saved_label_predictions(p,classes,meta).tolist() == ['b','b']
+    for metric in ['Accuracy','Weighted F1']:
+        assert _saved_label_predictions(p,classes,dict(meta,metric=metric)).tolist() == ['a','b']
+    meta['calibration'] = dict(policy=dict(method='f1_bias',temperature=1.,
+        delta=[0.,np.log(2.)],classes=classes))
+    assert _saved_label_predictions(p,classes,meta).tolist() == ['b','b']

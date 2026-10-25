@@ -85,6 +85,22 @@ def _rebuild_block_features(pipeline, test_path, *, add_missing_count, data_dire
     return xt_built, cat
 
 
+def _saved_label_predictions(probabilities, classes, metadata):
+    """Replay the recorded label decision; never calibrate probability metrics."""
+    import numpy as np
+    calibration = metadata.get('calibration') or {}
+    if metadata.get('metric') == 'Macro F1' and calibration:
+        if calibration.get('policy') is not None:
+            from .postprocessing import predict_labels
+            return predict_labels(probabilities, classes, calibration['policy'])
+        if calibration.get('multipliers') is not None:
+            from .calibration import calibrated_argmax
+            vector = np.asarray([calibration['multipliers'][str(label)] for label in classes],
+                                dtype='float64')
+            return calibrated_argmax(probabilities, classes, vector)
+    return np.asarray(classes, dtype=str)[np.asarray(probabilities).argmax(axis=1)]
+
+
 def predict_saved(model_directory, test_path, sample_path, output_path, *, threads=8,
                   target=None, task_type=None, data_directory=None):
     import numpy as np
@@ -156,13 +172,15 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
     algorithm = metadata.get("algorithm", "catboost")
     metric = metadata.get("metric")
     probabilities = None
+    calibrated_labels = (task_type == 'classification' and not probability_columns
+                         and metric == 'Macro F1' and bool(metadata.get('calibration')))
     if algorithm == "catboost":
         model_file = directory / "model.cbm"
         model = (CatBoostRegressor if task_type == "regression" else CatBoostClassifier)()
         model.load_model(str(model_file))
         if list(model.feature_names_) != columns:
             raise DataError("Model feature names conflict with metadata")
-        if task_type == "classification" and metric and probability_columns:
+        if task_type == "classification" and metric and (probability_columns or calibrated_labels):
             probabilities = np.asarray(model.predict_proba(x), dtype="float64")
             classes = [str(value) for value in model.classes_]
         else:
@@ -176,12 +194,15 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         if (not hasattr(bundle, "predict") or getattr(bundle, "algorithm", None) != algorithm
                 or bundle.task_type != task_type or list(bundle.feature_columns) != columns):
             raise DataError("Saved model bundle conflicts with metadata")
-        if task_type == "classification" and metric and probability_columns:
+        if task_type == "classification" and metric and (probability_columns or calibrated_labels):
             probabilities, classes = bundle.predict_proba(x)
         else:
             predictions = bundle.predict(x).reshape(-1)
             classes = bundle.classes
         source = "saved_real_model_" + algorithm
+    if calibrated_labels:
+        predictions = _saved_label_predictions(probabilities, classes, metadata)
+        probabilities = None
     if residual_column is not None:
         predictions = predictions + x[residual_column].to_numpy()
     if metadata.get("log_target"):

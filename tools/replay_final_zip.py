@@ -96,9 +96,11 @@ def main():
                   metric=spec['metric'],api_credentials_removed=True,
                   rmse=float(np.sqrt(np.mean((truth-actual[target].to_numpy())**2))) if truth is not None else None,
                   config=[{k:c.get(k) for k in ('validation_strategy','panel_research_v2','panel_final_r','forecast_period_column','seed')}
-                          for c in configs],results=summaries)
+                          for c in configs],results=summaries,
+                  trained_model_published=summaries[0]['research']['best_result'] is not None)
     (root/'verification.json').write_text(json.dumps(report,indent=2,default=str))
     print(json.dumps({k:v for k,v in report.items() if k!='results'},indent=2))
+    assert report['trained_model_published'], 'Only constant fallback was published; not an ML training smoke success'
 
 
 if __name__=='__main__': main()
