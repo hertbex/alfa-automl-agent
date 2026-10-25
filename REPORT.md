@@ -1921,3 +1921,42 @@ sample_submission/data_dictionary/task.md на месте), dist/, outputs-ло�
 docker-check-logs, git-история (3.5 МБ, чистка не требовалась). LOCAL_RUN.md
 скорректирован (упоминание удалённой .venv). Git-статус чист: удалённое
 не трекалось.
+
+## Сессия 033 (GLM-2) — 2026-10-25 — Round 3 C: постобработка классификации
+
+Ветка feat/round3-c-postprocess от main 92e29a4; worktree round3-c; venv312
+с пинами. Официальные CSV найдены на хосте
+(Documents/Codex/.../work/data/classification), SHA256 train зафиксирован.
+
+C0: аудит вероятностных путей main — сырые P (валидация/OOF) отделены от
+уже умноженных на legacy-мультипликаторы (candidate.csv label-метрик, бленд);
+канонический порядок sorted(y.unique()); class_weight_power смягчает
+эффективный prior. Наши per-class P/R/F1 + confusion получены на
+audit-части официального train (summary.json в work/round3_c, в git только
+агрегаты в ROUND3_C_RESULTS.md). Чужие числа XGBoost не использовались.
+
+C1: qwen_research/postprocessing.py — fit_policy/predict_labels/
+transform_probabilities, методы noop/tau/bias/legacy_multipliers/
+temperature/bcts; контракты label и probability разделены; 13 новых тестов
+(tests/test_postprocessing.py) на контракты, JSON-roundtrip, детерминизм,
+неизвестные/NaN метки. Общие production-файлы не менялись.
+
+C2/C3/C4: tools/bench_postprocess_tau.py — полностью вложенный протокол
+(dev/audit сплиты seed 42 и 7; inner-OOF для выбора; нетронутый audit для
+оценки). Результат: tau-only и bounded bias НЕ проходят гейт против
+нынешней legacy-политики (legacy 0.65251/0.62896 против bias
+0.65231/0.60821 на seed 42/7; tau ≈ raw). Решение: production policy не
+меняется, отрицательный результат зафиксирован. Temperature/BCTS снижают
+NLL, label-решение не меняют (по контракту). EM (C5) не реализован —
+после бесполезного C4 по плану.
+
+Побочная находка: LightGBM без force_row_wise/deterministic выбирает
+алгоритм гистограмм по таймингу — результат зависит от истории fit'ов в
+процессе (seed 7 давал raw F1 0.553/0.593/0.606). Через
+algorithms._fit_lightgbm флаги не проходят (whitelist). В бенче модель
+фитится напрямую; integration note для GLM-1 в ROUND3_C_RESULTS.md.
+
+Проверено фактически: 13 passed новые тесты; полный сьют и контрольный
+детерминизм-прогон — см. ниже/финальные числа. Ограничения: один алгоритм
+(lightgbm-ветка), модель бенча без feature-блоков, оценка на audit-части
+официального train, не скрытый test.
