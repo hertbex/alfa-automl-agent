@@ -27,6 +27,7 @@ _OPTIONS = {
                            "bounds": (0.0, 1.0)},
     "target_winsor_q": {"task_types": ("regression",),
                         "bounds": (0.9, 1.0)},
+    "residual_prior": {"task_types": ("regression",), "type": _BOOL},
     "feature_blocks": {"task_types": ("regression", "classification"),
                        "items": ("symmetric_pairs", "panel_target_stats",
                                  "group_numeric_stats", "missing_group_stats",
@@ -112,7 +113,7 @@ FAMILIES = {
 
 CATBOOST = "catboost"
 GENERIC_OPTIONS = ("add_missing_count", "log_target", "feature_blocks",
-                   "target_winsor_q")
+                   "target_winsor_q", "residual_prior")
 _available = {}
 _available_lock = threading.Lock()
 
