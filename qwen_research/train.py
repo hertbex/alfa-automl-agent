@@ -290,7 +290,23 @@ def main(argv=None):
                 print("FORECAST BLEND skipped:", blend["reason"], flush=True)
         else:
             blend = {"status": "skipped", "reason": "no trained champion"}
-    if not config.get("panel_research_v2") and summary.best_result is not None and args.seconds - (time.monotonic() - started) > 30:
+    legacy_forecast_publication = (not config.get("panel_research_v2")
+                                   and bool(config.get("forecast_structure"))
+                                   and args.task_type == "regression")
+    if legacy_forecast_publication:
+        # Forecast-structured regression (time factor with every test period
+        # strictly later than train, detected target-free): the OOF blend
+        # averages test predictions of fold models that each saw only a random
+        # 80% of the mixed train periods, and its selection on those random
+        # OOF rows cannot see the temporal shift. The published champion is
+        # instead its full-train refit forecast (candidate.csv), which uses the
+        # complete history. Measured on the period-5 replay of the official
+        # regression data: champion refit 40.11 RMSE vs published blend 43.27
+        # and a v8-style champions blend 42.60 (work/night-replay, 26.10).
+        blend = {"status": "single_model_kept",
+                 "reason": "forecast-structured regression publishes the full-history champion refit"}
+    if not config.get("panel_research_v2") and not legacy_forecast_publication \
+            and summary.best_result is not None and args.seconds - (time.monotonic() - started) > 30:
         try:
             blend_pool = list(publications)
             for oof_candidate in _collect_oof_candidates(run / "experiments", publications):

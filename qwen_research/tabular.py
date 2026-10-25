@@ -149,14 +149,19 @@ def prepare_data(data_directory, target, task_type, destination, *, seed=42,
         raise DataError('Rare class has fewer than 3 rows: cannot preserve every class across fit/validation/audit; no classes are dropped')
     index = np.arange(len(train))
     forecast_column = None
-    if panel_research_v2 and task_type == "regression" and not group_column and not time_column:
+    if task_type == "regression" and not group_column and not time_column:
+        # The same target-free temporal-structure detector serves both policies:
+        # the opt-in v2 forecast splits and (without the flag) the publication
+        # guard that keeps the full-history champion refit instead of an OOF
+        # fold-average blend on forecast-structured tasks.
         from .features import detect_time_column
         detected = detect_time_column(x)
         if detected is not None and x[detected].notna().all() and test_x[detected].notna().all():
             periods = np.sort(x[detected].unique())
             if len(periods) >= 4 and test_x[detected].min() > periods[-1]:
                 forecast_column = detected
-    if forecast_column:
+                config["forecast_structure"] = detected
+    if forecast_column and panel_research_v2:
         period = x[forecast_column]
         fit = np.flatnonzero((period < periods[-2]).to_numpy())
         valid = np.flatnonzero((period == periods[-2]).to_numpy())

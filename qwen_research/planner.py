@@ -155,9 +155,10 @@ def build_curriculum(task_type: str, allowed) -> list:
                           "min_child_samples": 20, "feature_fraction": 0.7,
                           "bagging_fraction": 0.8, "reg_lambda": 5.0,
                           "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.35}),
-            ("catboost", {"iterations": 1500, "depth": 8, "learning_rate": 0.05,
-                          "l2_leaf_reg": 3.0, "add_missing_count": True,
-                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),
+            # No catboost classification preset: the pinned Linux container
+            # measured 4549 s for 1500/d8 against the 900 s per-experiment cap
+            # (TZ C4), so the preset burned platform budget on timeouts. Qwen
+            # can still propose the family; the schema stays available.
             ("xgboost", {"n_estimators": 2000, "max_depth": 8, "learning_rate": 0.04,
                          "subsample": 0.8, "colsample_bytree": 0.7,
                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),
@@ -167,10 +168,10 @@ def build_curriculum(task_type: str, allowed) -> list:
                           "min_child_samples": 40, "feature_fraction": 0.85,
                           "bagging_fraction": 0.9, "reg_lambda": 1.0,
                           "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.5}),
-            ("catboost", {"iterations": 1200, "depth": 6, "learning_rate": 0.06,
-                          "l2_leaf_reg": 5.0, "add_missing_count": True,
-                          "feature_blocks": ["symmetric_pairs", "group_numeric_stats"],
-                          "class_weight_power": 0.35}),
+            ("lightgbm", {"n_estimators": 2000, "num_leaves": 95, "learning_rate": 0.04,
+                          "min_child_samples": 30, "feature_fraction": 0.6,
+                          "bagging_fraction": 0.7, "reg_lambda": 3.0,
+                          "feature_blocks": _ALL_BLOCKS, "class_weight_power": 0.35}),
         ],
         # Platform evidence (2026-10-23): the v4 curriculum (feature-block
         # regression presets, catboost first) scored 1490.507 while the v6
@@ -201,6 +202,13 @@ def build_curriculum(task_type: str, allowed) -> list:
             ("lightgbm", {"n_estimators": 3500, "num_leaves": 63, "learning_rate": 0.02,
                           "min_child_samples": 40, "feature_fraction": 0.85,
                           "bagging_fraction": 0.9, "reg_lambda": 1.0,
+                          "feature_blocks": _ALL_BLOCKS}),
+            # Extra decorrelated lightgbm member (subsampling axes differ from
+            # the champion preset): another full-refit candidate for champion
+            # selection on forecast-structured tasks at ~1 minute cost.
+            ("lightgbm", {"n_estimators": 2500, "num_leaves": 95, "learning_rate": 0.035,
+                          "min_child_samples": 30, "feature_fraction": 0.6,
+                          "bagging_fraction": 0.75, "reg_lambda": 2.0,
                           "feature_blocks": _ALL_BLOCKS}),
         ],
     }
