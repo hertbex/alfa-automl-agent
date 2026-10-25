@@ -343,7 +343,7 @@ _PREPROCESSING = {
 
 
 def _fit_lightgbm(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macro_f1,
-                  sample_weight=None):
+                  sample_weight=None, target_metric=None):
     import lightgbm as lgb
     weights = _class_weights(ytr, params.get("class_weighting")) if kind == "classification" else None
     common = {"n_estimators": params["n_estimators"], "num_leaves": params["num_leaves"],
@@ -354,6 +354,13 @@ def _fit_lightgbm(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macr
         if key in params:
             common[key] = params[key]
     if kind == "regression":
+        if target_metric is not None:
+            evaluation_metric = {"RMSE": "l2", "R2": "l2", "MAE": "l1"}.get(target_metric)
+            if evaluation_metric is None:
+                raise AlgorithmError("Unsupported LightGBM stopping metric: " + str(target_metric))
+            # Explicit metric disables objective-dependent defaults (including
+            # robust objectives); only the requested target selects iterations.
+            common["metric"] = evaluation_metric
         # Robust objectives for heavy right tails; delta/alpha come from the
         # validated contract and map to LightGBM's own objective parameters.
         loss = params.get("robust_loss")
@@ -369,9 +376,13 @@ def _fit_lightgbm(kind, xtr, ytr, xva, yva, params, threads, seed, optimize_macr
     model = constructor(**common)
     fit_common = {"sample_weight": sample_weight} if sample_weight is not None else {}
     if xva is not None:
-        model.fit(xtr, ytr, eval_set=[(xva, yva)], eval_metric="l1" if kind == "regression" else None,
-                  callbacks=[lgb.early_stopping(80, verbose=False)], **fit_common)
-        return model, int(model.best_iteration_) + 1
+        metric = (evaluation_metric if target_metric is not None else "l1") if kind == "regression" else None
+        model.fit(xtr, ytr, eval_set=[(xva, yva)], eval_metric=metric,
+                  callbacks=[lgb.early_stopping(80, verbose=False,
+                     first_metric_only=kind == "regression" and target_metric is not None)], **fit_common)
+        # LightGBM best_iteration_ is already a count, unlike XGBoost's
+        # zero-based best_iteration. Preserve the classification path here.
+        return model, int(model.best_iteration_) + (1 if kind == "classification" else 0)
     model.fit(xtr, ytr, **fit_common)
     return model, params["n_estimators"]
 
@@ -595,7 +606,7 @@ def power_class_weights(labels, power):
 
 def prepare_and_fit(algorithm, kind, parameters, x_fit, y_fit, x_valid, y_valid,
                     x_all, x_test, categorical_columns, *, threads, seed,
-                    optimize_macro_f1, sample_weight=None):
+                    optimize_macro_f1, sample_weight=None, target_metric=None):
     """Fit a non-CatBoost family; returns (preprocessor, model, best_iterations).
 
     `parameters` must already be a validated full configuration; transform
@@ -611,9 +622,10 @@ def prepare_and_fit(algorithm, kind, parameters, x_fit, y_fit, x_valid, y_valid,
     xva = prep.transform(x_valid) if x_valid is not None else None
     fitter = _FITTERS[algorithm]
     if algorithm in ("lightgbm", "xgboost"):
+        metric_kwargs = {"target_metric": target_metric} if algorithm == "lightgbm" else {}
         model, best_iterations = fitter(kind, xtr, y_fit, xva, y_valid,
                                         parameters, threads, seed, optimize_macro_f1,
-                                        sample_weight=sample_weight)
+                                        sample_weight=sample_weight, **metric_kwargs)
     else:
         model, best_iterations = fitter(kind, xtr, y_fit, xva, y_valid,
                                         parameters, threads, seed, optimize_macro_f1)

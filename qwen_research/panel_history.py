@@ -27,7 +27,7 @@ def key_for(frame, numeric, time_column):
     return pd.util.hash_pandas_object(data, index=False).astype(str)
 
 
-def choose_keys(frame, time_column):
+def choose_keys(frame, time_column, *, refine=False):
     # Preserve the established target-free discovery chain; only change how
     # its numeric components are represented, not which entities were selected.
     from .features import _greedy_panel_key, _panel_signature_score
@@ -41,6 +41,32 @@ def choose_keys(frame, time_column):
             if candidate > score + .1:
                 chosen, score = [c], candidate
     score = _panel_signature_score(key_for(frame, chosen, time_column), frame[time_column])
+    if refine and chosen:
+        # Target-free collision repair: only accept an additional numeric
+        # identity component if it preserves multi-period coverage AND removes
+        # at least half the within-period collisions. Weather-like columns
+        # split the panel by period and fail the coverage requirement.
+        def collisions(key):
+            counts = pd.DataFrame({'key':key.to_numpy(),
+                                   'time':frame[time_column].to_numpy()}).groupby(
+                                       ['key','time'],dropna=False).size()
+            return int(counts[counts > 1].sum())
+        current = collisions(key_for(frame, chosen, time_column))
+        best = None
+        if current >= max(10, .02 * len(frame)):
+            for column in frame.select_dtypes(include='number'):
+                if column == time_column or column in chosen or frame[column].nunique() < 2:
+                    continue
+                candidate = key_for(frame, chosen + [column], time_column)
+                coverage = _panel_signature_score(candidate, frame[time_column])
+                if coverage + 1e-12 < score:
+                    continue
+                collision_count = collisions(candidate)
+                if collision_count <= .5 * current and (best is None or collision_count < best[0]):
+                    best = collision_count, column, coverage
+        if best is not None:
+            _, column, score = best
+            chosen = chosen + [column]
     return chosen, score
 
 
@@ -67,7 +93,8 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
     info = {'active': False, 'policy': 'outer_train_only; leave_one_row_out; strict_past_lags'}
     if tcol is None or config.get('task_type') != 'regression' or len(train) < 1000:
         return train, test, info
-    chosen, signature = choose_keys(train, tcol)
+    chosen, signature = (choose_keys(train, tcol, refine=True)
+                         if config.get('panel_refine_keys') else choose_keys(train, tcol))
     if signature < .1:
         return train, test, info
     # Target-free leave-one-key-column-out healing. Only uniquely determined
@@ -111,6 +138,7 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
     out = np.full((len(train), len(columns)), np.nan)
     out_test = np.full((len(test), len(columns)), np.nan)
     strengths = []
+    hierarchical_loo = bool(config.get('panel_hierarchical_loo', False))
 
     def eb_strength_rows(table, lookup):
         """Row-wise EB strength with the row's own label excluded everywhere.
@@ -153,6 +181,8 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
             m = np.where(between_q > 0,
                          np.where(msw_q == 0, .001, msw_q / np.maximum(between_q, 1e-12)),
                          np.where(msw_q == 0, 10.0, 1000.0))
+        # Same non-identifiable ANOVA fallback as scalar eb_strength().
+        m = np.where((kq < 2) | (Nq <= kq), 10.0, m)
         return np.clip(m, .001, 1000.0)
 
     def compute(outside, queries, qkeys, qt, *, leave_self_out=False):
@@ -161,7 +191,7 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
         std = std if np.isfinite(std) else 0.
         result = np.tile(np.asarray([prior, std, 0.] +
             ([0., 0., 0., 0., 0., 0., 0.] if lags else [])), (len(queries), 1))
-        for key, query_key in zip(keys, qkeys):
+        for level, (key, query_key) in enumerate(zip(keys, qkeys)):
             table = pd.DataFrame({'key': key.iloc[outside].to_numpy(),
                 'y': targets.iloc[outside].to_numpy(), 'time': times[outside]})
             grouped = table.groupby('key', sort=False)['y']
@@ -202,7 +232,11 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
                 std_row = np.sqrt(np.maximum(spread / max(pool_n - 2.0, 1.0), 0.0))
                 m = eb_strength_rows(table, row_positions) if adaptive else np.full(len(queries), 10.0)
                 strengths.extend([float(np.min(m)), float(np.max(m))])
-                base = prior_row
+                # Initialize the own-label-free global prior ONCE, then
+                # inherit the parent estimate exactly like query encoding.
+                # The consistent hierarchy is research opt-in: the measured
+                # ablation was mixed across families, so keep release policy.
+                base = result[:, 0] if hierarchical_loo and level > 0 else prior_row
                 fallback = std_row
             else:
                 m = eb_strength(grouped) if adaptive else 10.
@@ -257,5 +291,26 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
         xt[col] = out_test[:,j].astype('float32')
     info.update(active=True, key_columns=chosen, signature=signature,
                 added_columns=columns, eb_min=float(min(strengths)), eb_max=float(max(strengths)),
-                statistics_rows=len(pool))
+                statistics_rows=len(pool), hierarchical_loo=hierarchical_loo)
+    if config.get('panel_history_diagnostics'):
+        # Diagnostics only: never alter the model feature matrix/count column.
+        # 2 = exact history; 1 = coarse-only; 0 = no known group.
+        train_any = np.zeros(len(train), dtype=bool)
+        test_any = np.zeros(len(test), dtype=bool)
+        own = np.zeros(len(train)); own[pool] = 1.
+        train_level = np.full(len(train), -1, dtype=int)
+        test_level = np.full(len(test), -1, dtype=int)
+        for level, (key, query_key) in enumerate(zip(keys, test_keys)):
+            counts = key.iloc[pool].value_counts()
+            train_n = key.map(counts).fillna(0).to_numpy() - own
+            test_n = query_key.map(counts).fillna(0).to_numpy()
+            train_any |= train_n > 0; test_any |= test_n > 0
+            train_level[train_n > 0] = level
+            test_level[test_n > 0] = level
+        info['availability'] = {
+            'train': np.where(train_n > 0, 2, train_any.astype(int)).tolist(),
+            'test': np.where(test_n > 0, 2, test_any.astype(int)).tolist(),
+            'train_exact_count': train_n.tolist(), 'test_exact_count': test_n.tolist(),
+            'train_fallback_level': train_level.tolist(), 'test_fallback_level': test_level.tolist(),
+        }
     return x, xt, info
