@@ -2214,3 +2214,20 @@ before/after — в research/FINAL_PRIVATE_RESULTS.md.
 
 md.
 
+
+
+## Сессия 2026-10-25T21:42:21+03:00 — PROMPT_3_CODEX, финальная регрессия и интеграция
+Работа в work/t30/v14, ветка feat/final-r-integration; production commit441cdfb. Реализованы: opt-in согласованный hierarchical LOO и exact/coarse diagnostics; regression LightGBM iteration-count fix; исследовательский key collision refinement (релизный флаг OFF после отрицательного полного replay); восстановление feature recipe в generic forecast_member и доверенных fixed_iterations ниже search minimum; сохранение feature flags для predict_saved. Интегрирована feat/final-private-contracts20b9353 (Accuracy, metric guards, R2 forecast guard), исправлена вариация balanced-accuracy parser.
+Проверки:6 последовательных operator benchmarks (panel/earlystop/key × seed42/7, периоды4/5, LGBM+CatBoost), hashes/versions/time/RSS в research/final_r. Полный pytest327passed/5skipped/106subtests,52.32с. Полный ZIP official regression480s/6experiments: exit0,22449строк,API0; saved LightGBM forecast воспроизведён с max_abs_difference0.0. Внешний replay: v15 RMSE42.352776; key-кандидат44.912663 отклонён; recipe-fix без ключа42.277556 (малый плюс, не hidden score).
+Ограничения: classification smoke300s/1experiment дал только constant fallback после timeout worker — это НЕ успех ML-обучения. Запущен повтор900s/1experiment, результат пока ожидается. Linux/3ч прогон/новый leaderboard score не получены. v15 в истории Changellenge после обновления всё ещё Проверяется (submission2e5a81e8-5940-4c31-9854-dd1ada1b9a19,20:46). v16 НЕ отправлялся.
+Пока код опубликован только в feat/final-r-integration. Финальная фиксация результатов, merge в main и выдача ZIP после завершения проверок. f1_bias, hierarchical LOO и panel_final_r OFF; capacity/log_target/two-stage/красный список не включались.
+
+
+## Завершение QA и релиз 25.10, около22:00 МСК
+
+- Source commit:42653d267c4de709f1d9050621d9803ff5bd36a4. ZIP alfa-automl-v16-42653d2.zip, SHA256 7fab3e779563ec0c8fdedac59da45f3dc4d8cf6c543c7af845bf8d20d1464299,29 корневых файлов,CRC и каждый hash manifest проверены. panel_research_v2=true; panel_final_r=false; postprocess_f1_bias=false; hierarchical LOO default OFF. Пресеты/requirements не менялись.
+- Финальный pytest328passed,5skipped,106subtests,57.96с. Официальный regression smoke6exp:exit0,22449,API0,126.47с. Точный финальный ZIP после последней правки predict:regression2exp,exit0,22449,trained=true,API0,50.33с. Все flags ON:46.98с; все OFF:21.47с; оба обучили модель и дали22449 строк.
+- Официальная classification:900s/1exp,exit0,41166,API0,trained=true. Реальный wall766.33с: модель и CSV полностью сохранены до OOF; OOF остановлен worker timeout, штатный guard сохранил trained result и опубликовал модель. Это не полный пятифолдовый OOF-прогон. Короткий300s smoke ранее дал constant fallback, его НЕ засчитываем как успех ML.
+- Проверка predict_saved дополнительно выявила старое игнорирование legacy calibration:4.34% меток расходились. Исправлено воспроизведение legacy multipliers/f1-policy только для Macro F1; unit tests и фактическое совпадение всех41166 меток с опубликованным CSV подтверждены. Regression восстановлен с max_abs_difference0.0. Последняя правка ZIP затронула только automl_predict.py: все training members побайтно совпадают с прошедшим обе официальные задачи архивом.
+- Никаких новых API-запросов, Linux/3ч прогон не проводились. Нового платформенного скора нет; v16 не отправлялся. Нет доказательства2750/top10. Отклонённый полный key replay44.912663 хуже v15 42.352776; безопасный recipe-only replay42.277556. Исследовательские варианты не включены ради красивых operator метрик.
+- Copilot/private ветка включена; новой опубликованной GLM classification ветки при последней проверке нет, f1_bias OFF. Открыты runner-up pool, audit-vs-dev champion policy, rare classes<3 и общий generic audit recipe вне forecast.

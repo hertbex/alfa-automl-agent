@@ -1,0 +1,51 @@
+{
+  "zip_sha256": "a440d4653b1ff9983cfdc56d5f22691f8ca8c9e20704c9377f37dc6288754172",
+  "seconds": 74.2279465419706,
+  "exit_code": 0,
+  "rows": 18308,
+  "columns": [
+    "id",
+    "site_eui"
+  ],
+  "replay": true,
+  "metric": "RMSE",
+  "api_credentials_removed": true,
+  "rmse": 42.277555526933675,
+  "config": [
+    {
+      "validation_strategy": null,
+      "panel_research_v2": true,
+      "panel_final_r": false,
+      "forecast_period_column": "Year_Factor",
+      "seed": 42
+    }
+  ],
+  "api_usage": {
+    "completion_tokens": 0,
+    "prompt_tokens": 0,
+    "requests": 0,
+    "usage_responses": 0
+  },
+  "blend": {
+    "audit_scores": {
+      "e001": 46.359986037722635,
+      "e002": 41.0412718651666,
+      "e005": 40.27187338902969
+    },
+    "ensemble_audit_score": 41.36013103932341,
+    "members": [
+      "e005",
+      "e002",
+      "e001"
+    ],
+    "reason": null,
+    "single_audit_score": 40.27187338902969,
+    "status": "single_model_kept",
+    "weights": [
+      0.35088575191008387,
+      0.3443077159343785,
+      0.30480653215553766
+    ]
+  },
+  "experiment_count": 6
+}

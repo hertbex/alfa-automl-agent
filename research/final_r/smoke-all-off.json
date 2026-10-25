@@ -1,0 +1,30 @@
+{
+  "zip_sha256": "d198536c68223912fb7a9a1749f755667a3f44ad0957dccafc3d6499b4289380",
+  "seconds": 21.470677000004798,
+  "exit_code": 0,
+  "rows": 22449,
+  "columns": [
+    "id",
+    "site_eui"
+  ],
+  "replay": false,
+  "metric": "RMSE",
+  "api_credentials_removed": true,
+  "rmse": null,
+  "config": [
+    {
+      "validation_strategy": null,
+      "panel_research_v2": null,
+      "panel_final_r": false,
+      "forecast_period_column": null,
+      "seed": 42
+    }
+  ],
+  "trained_model_published": true,
+  "api_usage": {
+    "completion_tokens": 0,
+    "prompt_tokens": 0,
+    "requests": 0,
+    "usage_responses": 0
+  }
+}

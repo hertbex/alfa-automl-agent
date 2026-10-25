@@ -1,0 +1,32 @@
+{
+  "zip_sha256": "1f299239f9662d544543ec5621c74970f6cf6eed44952bd3bb017e1e0f6a53d2",
+  "seconds": 166.26324499980547,
+  "exit_code": 0,
+  "rows": 41166,
+  "columns": [
+    "id",
+    "attack_cat"
+  ],
+  "replay": false,
+  "metric": "Macro F1",
+  "api_credentials_removed": true,
+  "rmse": null,
+  "config": [
+    {
+      "validation_strategy": null,
+      "panel_research_v2": null,
+      "panel_final_r": false,
+      "forecast_period_column": null,
+      "seed": 42
+    }
+  ],
+  "api_usage": {
+    "completion_tokens": 0,
+    "prompt_tokens": 0,
+    "requests": 0,
+    "usage_responses": 0
+  },
+  "trained_model_published": false,
+  "reason": "experiment_limit",
+  "blend": null
+}

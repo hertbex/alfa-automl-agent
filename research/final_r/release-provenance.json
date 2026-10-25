@@ -1,0 +1,29 @@
+{
+  "source_commit": "42653d267c4de709f1d9050621d9803ff5bd36a4",
+  "zip_sha256": "7fab3e779563ec0c8fdedac59da45f3dc4d8cf6c543c7af845bf8d20d1464299",
+  "previous_training_smoke_zip_sha256": "1f299239f9662d544543ec5621c74970f6cf6eed44952bd3bb017e1e0f6a53d2",
+  "changed_members": [
+    "automl_predict.py"
+  ],
+  "training_members_identical": true,
+  "flags": {
+    "panel_research_v2": true,
+    "panel_final_r": false,
+    "postprocess_f1_bias": false
+  },
+  "pytest": {
+    "passed": 328,
+    "skipped": 5,
+    "subtests": 106,
+    "seconds": 57.96
+  },
+  "predict_saved": {
+    "regression_max_abs_difference": 0.0,
+    "classification_exact_match_rows": 41166
+  },
+  "limitations": [
+    "No Linux parity or 3h run",
+    "Classification OOF interrupted after completed trained model checkpoint",
+    "No new leaderboard score; v15 pending"
+  ]
+}

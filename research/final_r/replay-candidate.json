@@ -1,0 +1,51 @@
+{
+  "zip_sha256": "7229cce9b2c418126e9cb98bbed4948dc3625887d5aef21e83c280991dba5050",
+  "seconds": 88.93588250014,
+  "exit_code": 0,
+  "rows": 18308,
+  "columns": [
+    "id",
+    "site_eui"
+  ],
+  "replay": true,
+  "metric": "RMSE",
+  "api_credentials_removed": true,
+  "rmse": 42.37610170887279,
+  "config": [
+    {
+      "validation_strategy": null,
+      "panel_research_v2": true,
+      "forecast_period_column": "Year_Factor",
+      "seed": 42
+    }
+  ],
+  "api_usage": {
+    "completion_tokens": 0,
+    "prompt_tokens": 0,
+    "requests": 0,
+    "usage_responses": 0
+  },
+  "blend": {
+    "audit_scores": {
+      "e001": 46.359986037722635,
+      "e002": 47.24160384883614,
+      "e005": 45.45911822317821
+    },
+    "ensemble_audit_score": 44.50023033008973,
+    "experiment_id": "forecast-blend",
+    "members": [
+      "e005",
+      "e001",
+      "e002"
+    ],
+    "reason": null,
+    "single_audit_score": 45.45911822317821,
+    "status": "ensemble_published",
+    "weights": [
+      0.3398081834939463,
+      0.3332050267246709,
+      0.3269867897813826
+    ]
+  },
+  "experiment_count": 6
+}
