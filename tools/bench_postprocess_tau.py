@@ -89,7 +89,8 @@ def run_seed(seed, args, x, xt, y, cat, order, out):
         print(f"seed {seed} fold {fold + 1}/{INNER_FOLDS} done", flush=True)
     truth_dev = y.iloc[dev].to_numpy().astype(str)
     policies = {}
-    for method in ("noop", "tau", "bias", "legacy_multipliers", "temperature", "bcts"):
+    for method in ("noop", "tau", "bias", "legacy_multipliers", "f1_bias",
+                   "temperature", "bcts"):
         policies[method] = pp.fit_policy(oof, truth_dev, order, method=method, seed=seed)
     audit_p = predict_raw(args.algorithm, BASE_PARAMETERS, x, y, dev, x.iloc[audit],
                           x, xt, cat, args.threads, seed)
@@ -155,7 +156,7 @@ def main():
     for run in runs:
         raw = run["results"]["noop"]["audit_macro_f1"]
         legacy = run["results"]["legacy_multipliers"]["audit_macro_f1"]
-        for method in ("tau", "bias", "temperature", "bcts"):
+        for method in ("tau", "bias", "f1_bias", "temperature", "bcts"):
             value = run["results"][method]["audit_macro_f1"]
             gates.append({"seed": run["seed"], "method": method, "audit_macro_f1": value,
                           "delta_vs_raw": round(value - raw, 6),

@@ -150,6 +150,16 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fit_policy(self.P, self.y, CLASSES, method="magic")
 
+    def test_f1_bias_never_below_legacy_on_selection(self):
+        policy = fit_policy(self.P, self.y, CLASSES, method="f1_bias")
+        self.assertGreaterEqual(policy["selection_macro_f1"],
+                                policy["selection_macro_f1_legacy"] - 1e-12)
+        labels = predict_labels(self.P, CLASSES, policy)
+        self.assertTrue(set(labels) <= set(CLASSES))
+        # Label policy: probabilities stay unchanged (row-normalized input).
+        transformed = transform_probabilities(self.P, CLASSES, policy)
+        np.testing.assert_allclose(transformed.sum(axis=1), 1.0, atol=1e-9)
+
     def test_per_class_report_and_confusion(self):
         policy = fit_policy(self.P, self.y, CLASSES, method="noop")
         labels = predict_labels(self.P, CLASSES, policy)

@@ -25,7 +25,7 @@ POLICY_VERSION = 1
 DEFAULT_TAU_GRID = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.65, 0.75)
 DEFAULT_TEMPERATURE_GRID = (0.5, 0.7, 0.85, 1.0, 1.2, 1.5, 2.0, 3.0, 5.0)
 DEFAULT_BIAS_GRID = (0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0)
-LABEL_METHODS = ("noop", "tau", "bias", "legacy_multipliers")
+LABEL_METHODS = ("noop", "tau", "bias", "legacy_multipliers", "f1_bias")
 PROBABILITY_METHODS = ("noop", "temperature", "bcts")
 
 
@@ -150,6 +150,41 @@ def fit_policy(P_select: np.ndarray, y_select: Sequence, classes: Sequence[str],
                       selection_macro_f1_raw=_macro_f1(
                           truth, _labels_from_scores(log_p, order), order))
         return policy
+    if method == "f1_bias":
+        # Generalized legacy policy: score = log(P)/T + delta_c. Legacy
+        # multipliers are the T=1, delta=log(m) special case; the finer
+        # temperature/delta search around that seed can only improve the
+        # selection metric. Every accepted step must improve Macro F1.
+        from .calibration import optimize_class_multipliers
+        multipliers, _, legacy_f1 = optimize_class_multipliers(select, truth, order)
+        log_p = _log_matrix(select)
+        delta = np.log(np.clip(multipliers, 1e-6, None))
+        best_t, best_score, best_delta = 1.0, legacy_f1, delta.copy()
+        for temperature in temperature_grid:
+            scaled = log_p / float(temperature)
+            local_delta = delta.copy()
+            local_score = _macro_f1(truth, _labels_from_scores(
+                scaled + local_delta, order), order)
+            for _ in range(max(1, bias_cycles)):
+                improved = False
+                for index in range(len(order)):
+                    for step in bias_grid:
+                        trial = local_delta.copy()
+                        trial[index] += float(step) * (1.0 if trial[index] >= 0 else -1.0)
+                        value = _macro_f1(truth, _labels_from_scores(
+                            scaled + trial, order), order)
+                        if value > local_score + 1e-12:
+                            local_delta, local_score = trial, value
+                            improved = True
+                if not improved:
+                    break
+            if local_score > best_score + 1e-12:
+                best_t, best_score, best_delta = float(temperature), local_score, local_delta.copy()
+        policy = dict(head, temperature=best_t,
+                      delta=[float(value) for value in best_delta],
+                      selection_macro_f1=best_score,
+                      selection_macro_f1_legacy=legacy_f1)
+        return policy
     if method == "bias":
         log_p = _log_matrix(select)
         log_pi = np.log(np.maximum(prior, EPSILON))
@@ -244,6 +279,14 @@ def predict_labels(P_raw: np.ndarray, classes: Sequence[str], policy: Dict) -> n
     if method in ("noop", "temperature", "bcts"):
         return _labels_from_scores(log_p, order)
     prior = np.asarray(policy.get("source_prior", []), dtype="float64")
+    if method == "f1_bias":
+        temperature = float(policy.get("temperature", 1.0))
+        if not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError("policy temperature must be positive")
+        delta = np.asarray(policy.get("delta", []), dtype="float64")
+        if delta.shape != (len(order),) or not np.isfinite(delta).all():
+            raise ValueError("policy delta must be finite and match classes")
+        return _labels_from_scores(log_p / temperature + delta, order)
     if prior.shape != (len(order),) or not np.isfinite(prior).all() or (prior <= 0).any():
         raise ValueError("policy source_prior must be positive and match classes")
     log_pi = np.log(prior)
@@ -274,7 +317,7 @@ def transform_probabilities(P_raw: np.ndarray, classes: Sequence[str],
     order = _policy_head(policy, classes)
     matrix = _matrix(P_raw, order)
     method = str(policy.get("method", "noop"))
-    if method in ("noop", "tau", "bias", "legacy_multipliers"):
+    if method in ("noop", "tau", "bias", "legacy_multipliers", "f1_bias"):
         return _normalized_rows(matrix)
     temperature = float(policy.get("temperature", 1.0))
     if not math.isfinite(temperature) or temperature <= 0:
