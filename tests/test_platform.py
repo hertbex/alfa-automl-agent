@@ -34,11 +34,24 @@ class PlatformContractTests(unittest.TestCase):
                               train_rows='0,1.0,0\n1,2.0,1\n')
             self.assertEqual(discover_task(task)['metric'],'Macro F1')
 
+    def test_accuracy_is_primary_despite_supplementary_f1(self):
+        # Accuracy is a fully supported primary metric: classification task
+        # type, maximize direction, label output. The metric is read from the
+        # description, never guessed from the target type.
+        with tempfile.TemporaryDirectory() as d:
+            task=self.fixture(Path(d),'Accuracy; supplementary Macro F1 and Weighted F1',
+                              train_rows='0,1.0,0\n1,2.0,1\n')
+            spec=discover_task(task)
+            self.assertEqual(spec['metric'],'Accuracy')
+            self.assertEqual(spec['task_type'],'classification')
+            self.assertEqual(spec['prediction_kind'],'label')
+
     def test_every_registered_metric_is_detected_with_task_type(self):
         for metric, kind in (('RMSE','regression'),('root mean squared error','regression'),
                              ('MAE','regression'),('mean absolute error','regression'),
                              ('R2','regression'),('R-squared','regression'),
                              ('Macro F1','classification'),('Weighted F1','classification'),
+                             ('Accuracy','classification'),('accuracy','classification'),
                              ('ROC AUC','classification'),('ROC-AUC','classification'),
                              ('log loss','classification'),('cross-entropy','classification')):
             with tempfile.TemporaryDirectory() as d:
@@ -47,7 +60,7 @@ class PlatformContractTests(unittest.TestCase):
                 spec=discover_task(self.fixture(Path(d),metric,train_rows=rows))
                 self.assertEqual(spec['metric'],({'R-squared':'R2','mean absolute error':'MAE',
                     'root mean squared error':'RMSE','ROC AUC':'ROC-AUC','log loss':'LogLoss',
-                    'cross-entropy':'LogLoss'}.get(metric,metric)),metric)
+                    'cross-entropy':'LogLoss','accuracy':'Accuracy'}.get(metric,metric)),metric)
                 self.assertEqual(spec['task_type'],kind,metric)
 
     def test_wide_probability_template_is_discovered(self):
@@ -86,8 +99,29 @@ class PlatformContractTests(unittest.TestCase):
             self.assertEqual(spec['probability_columns'],{'unusual_target':'yes'})
 
     def test_unknown_metric_still_fails_loudly(self):
+        # Accuracy is supported now; the refusal contract is checked with a
+        # genuinely unsupported metric.
         with tempfile.TemporaryDirectory() as d:
-            with self.assertRaises(DataError):discover_task(self.fixture(Path(d),'accuracy only'))
+            with self.assertRaises(DataError):discover_task(self.fixture(Path(d),'cohen kappa only'))
+
+    def test_rare_class_fails_loudly_before_baseline_and_fallback(self):
+        # P6 reproduction: a class with 1-2 rows stops prepare_data before any
+        # baseline training or fallback publication can happen. Documented
+        # known limitation; no classes are ever dropped silently.
+        import pandas as pd
+        from qwen_research.tabular import prepare_data
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            rows=[{'sample_id':f'r{i:03d}','feature':float(i%17),'unusual_target':
+                   'rare' if i<2 else f'common{i%3}'} for i in range(90)]
+            pd.DataFrame(rows).to_csv(root/'train.csv',index=False)
+            pd.DataFrame([{'sample_id':'t0','feature':1.0}]).to_csv(root/'test.csv',index=False)
+            pd.DataFrame([{'sample_id':'t0','unusual_target':'common0'}]).to_csv(
+                root/'sample_submission.csv',index=False)
+            with self.assertRaises(DataError) as caught:
+                prepare_data(str(root),'unusual_target','classification',root/'config.json')
+            self.assertIn('Rare class',str(caught.exception))
+            self.assertFalse((root/'config.json').exists())
 
     def test_escape_path_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:

@@ -142,6 +142,11 @@ def _f1(average):
     return scorer
 
 
+def _accuracy(labels, prediction_labels, _classes):
+    from sklearn.metrics import accuracy_score
+    return float(accuracy_score(labels, prediction_labels))
+
+
 def _roc_auc(labels, matrix, classes):
     if len(classes) < 2:
         raise MetricError("ROC-AUC needs at least two classes")
@@ -176,6 +181,7 @@ register_metric("MAE", "regression", "minimize", _mae)
 register_metric("R2", "regression", "maximize", _r2)
 register_metric("Macro F1", "classification", "maximize", _f1("macro"))
 register_metric("Weighted F1", "classification", "maximize", _f1("weighted"))
+register_metric("Accuracy", "classification", "maximize", _accuracy)
 register_metric("ROC-AUC", "classification", "maximize", _roc_auc, requires_probabilities=True)
 register_metric("LogLoss", "classification", "minimize", _log_loss, requires_probabilities=True)
 
@@ -425,6 +431,9 @@ _PATTERNS = (
     ("R2", re.compile(r"(?i)\br2\b|\br²\b|\br\^2\b|r[\s-]squared|coefficient[\s-]of[\s-]determination")),
     ("Macro F1", re.compile(r"(?i)macro[\s-]?f1|average\s*=\s*['\"]macro")),
     ("Weighted F1", re.compile(r"(?i)weighted[\s-]?f1")),
+    # "balanced accuracy" is a different, unsupported metric: it must keep
+    # failing loudly instead of being read as plain accuracy.
+    ("Accuracy", re.compile(r"(?i)(?<!balanced )\baccuracy\b")),
     ("ROC-AUC", re.compile(r"(?i)roc[\s_-]?auc|(?<![a-z0-9])auc(?![a-z0-9])")),
     ("LogLoss", re.compile(r"(?i)log[\s-]?loss|logarithmic[\s-]loss|cross[\s-]?entropy")),
 )

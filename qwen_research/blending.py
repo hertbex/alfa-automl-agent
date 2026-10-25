@@ -243,9 +243,12 @@ def blend_published_experiments(task: TaskSpec, publisher: SubmissionPublisher,
                 "skipped": skipped}
     combined_test = _combine(members, weights, "test")
     calibration = None
-    if task.task_type == "classification" and not metric_requires_probabilities(task.metric):
+    if task.task_type == "classification" and task.metric == "Macro F1":
         # Fit per-class multipliers on the blended OOF matrix and apply them
-        # to the blended test matrix before labels are produced.
+        # to the blended test matrix before labels are produced. Metric guard:
+        # the multipliers are selected by Macro F1, so this never runs under
+        # Weighted F1/Accuracy (plain argmax labels) or probability metrics
+        # (raw probabilities must reach the submission untouched).
         from .calibration import optimize_class_multipliers
         combined_oof = _combine(members, weights, "oof")
         multipliers, calibrated_f1, baseline_f1 = optimize_class_multipliers(

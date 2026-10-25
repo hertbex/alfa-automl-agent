@@ -22,7 +22,7 @@ import math
 from pathlib import Path
 
 from .contracts import ExperimentResult, ExperimentSpec, Hypothesis
-from .metrics import compute_metric
+from .metrics import compute_metric, metric_direction
 from .metrics import improved as metric_improved
 
 MIN_IMPROVEMENT = 1e-9
@@ -61,6 +61,17 @@ def _blend(task, config, runner, publisher, publications, *, y, timeout_s, info)
     import numpy as np
     if task.task_type != "regression":
         info["reason"] = "forecast ensemble is regression-only"
+        return info
+    if metric_direction(task.metric) != "minimize":
+        # Direction guard: this scheme ranks members by ascending score and
+        # weights them by inverse error. For a maximize metric (e.g. R2) both
+        # steps are wrong: a model with R2=0.6 would outrank R2=0.9 and soak
+        # up the larger weight. Instead of re-sorting (inverse weights would
+        # still be meaningless for R2), the whole scheme is refused and the
+        # already verified champion stays published.
+        info["reason"] = (f"forecast ensemble ranks and weights members as errors; "
+                          f"{task.metric} is a maximize metric, so the scheme is "
+                          "disabled and the verified champion is kept")
         return info
     audit_rows = [int(row) for row in (config.get("audit_indices") or [])]
     if len(audit_rows) < 2:
