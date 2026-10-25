@@ -97,6 +97,34 @@ feat/night-D существуют. Ветка пересоздана теми ж
 у меня — только блок сериализации чемпиона (feature-pipeline.json) и импорт
 Joblib/метаданных; конфликтные зоны при интеграции: конец _worker.
 
+## B2 — окружение v10env-b — ВЫПОЛНЕНО (с одним задокументированным отклонением)
+
+- Прямой pip install больших колёс в контейнере падает по сети
+  (ReadTimeoutError files.pythonhosted.org; фоновый запуск погиб при
+  распаковке, dry-run тоже ловит таймаут) — воспроизведён рецепт §0.
+- Рабочий рецепт: cross-platform resolve на хосте (pip install --dry-run
+  --report с --platform manylinux_2_17/2_28/2014 --python-version 3.12
+  --only-binary=:all:) -> curl на хосте (86 колёс, ~1.6 GB) -> docker cp ->
+  pip install --no-index --find-links /wheels. Плюс apt-get libgomp1.
+- Стек: numpy 1.26.4 / scipy 1.12.0 / pandas 2.2.3 / sklearn 1.5.2 /
+  catboost 1.2.8 / lightgbm 4.6.0 / xgboost 2.1.4 (+ nvidia-nccl-cu12 2.32.3,
+  пришедший зависимостью xgboost) / optuna / openai / psutil / statsmodels /
+  category-encoders / feature-engine / imbalanced-learn.
+- torch 2.5.1: pypi-CUDA сборка требует nvidia-библиотеки при самом импорте
+  (libcudart). Для CPU-контейнера поставлена официальная torch 2.5.1+cpu
+  (download.pytorch.org/whl/cpu, 167 MB) — ОТКЛОНЕНИЕ ОТ ПИНА ПО СБОРКЕ,
+  версия совпадает. Для точного паритета с платформой (CUDA-сборка) список
+  из 13 nvidia/triton колёс резолвится тем же рецептом (~2.4 GB) — оставлено
+  на утро, ссылки воспроизводимы командой из журнала.
+- Проверено: import torch + CPU-операции; mlp_torch зарегистрирован в
+  available_algorithms(); РЕАЛЬНОЕ ОБУЧЕНИЕ mlp_torch — тест
+  test_mlp_torch проходит (14/14 test_algorithms.py).
+- autogluon/lightautoml НЕ установлены: lightautoml тянет json2html
+  (не резолвится под cross-platform constraint), стек autogluon ~10 пакетов;
+  в curriculum v2 пресеты не используют. Не блокирует T26/T18/бенчи.
+- Финальный полный прогон в контейнере: 252 passed, 4 skipped,
+  96 subtests (с torch активных тестов больше, чем в обрезанном окружении).
+
 ## Блокировки
 
 (пока нет)
