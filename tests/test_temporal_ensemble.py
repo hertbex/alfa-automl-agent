@@ -56,7 +56,7 @@ class FakePublisher:
         return SimpleNamespace(experiment_id=experiment.experiment_id)
 
 
-def write_publication(root, experiment_id, values, target="target"):
+def write_publication(root, experiment_id, values, target="target", score=1.0):
     import pandas as pd
     directory = root / experiment_id
     directory.mkdir(parents=True, exist_ok=True)
@@ -65,7 +65,7 @@ def write_publication(root, experiment_id, values, target="target"):
                   target: values}).to_csv(submission, index=False)
     metadata = directory / "model-metadata.json"
     metadata.write_text("{}", encoding="utf-8")
-    return {"experiment_id": experiment_id, "score": 1.0, "algorithm": "catboost",
+    return {"experiment_id": experiment_id, "score": score, "algorithm": "catboost",
             "parameters": {}, "metric": "RMSE",
             "artifacts": {"submission": str(submission), "metadata": str(metadata)}}
 
@@ -177,6 +177,69 @@ class GateTests(unittest.TestCase):
                                             y=self.pd.Series(dtype="float64"),
                                             timeout_s=10.0)
             self.assertIn(info["status"], ("skipped", "failed"))
+
+
+class DirectionGuardTests(unittest.TestCase):
+    """P2: the forecast scheme ranks by ascending score and weights by inverse
+    error. For maximize metrics (R2) both steps are wrong, so the scheme is
+    refused outright and the verified champion stays published."""
+
+    def setUp(self):
+        import numpy as np
+        import pandas as pd
+        self.np = np
+        self.pd = pd
+
+    def test_r2_counterexample_refuses_the_scheme_and_keeps_the_champion(self):
+        # Mandatory counterexample: model A has R2=0.9, B has R2=0.6. Sorting
+        # ascending plus inverse-error weights would prefer B (smaller
+        # number); the direction guard must fire before any member training.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.mkdir(parents=True, exist_ok=True)
+            sample_path = root / "sample.csv"
+            self.pd.DataFrame({"row_id": [f"r{i}" for i in range(6)],
+                               "target": [0.0] * 6}).to_csv(sample_path, index=False)
+            task = SimpleNamespace(task_type="regression", metric="R2", target="target",
+                                   validation_id="v-test")
+            config = {"audit_indices": [2, 3, 4, 5]}
+            y = self.pd.Series([9.0, 11.0, 10.0, 12.0, 14.0, 16.0], index=range(6))
+            publications = [write_publication(root, "A", [1.0] * 6, score=0.9),
+                            write_publication(root, "B", [0.0] * 6, score=0.6)]
+            runner = FakeRunner({"A": y.iloc[2:].to_numpy(), "B": y.iloc[2:].to_numpy()},
+                                {"A": 0.9, "B": 0.6})
+            runner.rows = self.np.asarray(config["audit_indices"])
+            publisher = FakePublisher(root / "artifacts", sample_path)
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=200.0)
+            self.assertEqual(info["status"], "skipped")
+            self.assertIn("maximize", info["reason"])
+            self.assertEqual(runner.calls, [])
+            self.assertEqual(publisher.published, [])
+
+    def test_rmse_still_runs_the_scheme(self):
+        # The guard must not change RMSE behavior: minimize metrics proceed.
+        truth = self.np.asarray([10.0, 12.0, 14.0, 16.0])
+        predictions = {"m1": truth + [2.0, -2.0, 2.0, -2.0],
+                       "m2": truth + [-2.0, 2.0, -2.0, 2.0]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.mkdir(parents=True, exist_ok=True)
+            sample_path = root / "sample.csv"
+            self.pd.DataFrame({"row_id": [f"r{i}" for i in range(6)],
+                               "target": [0.0] * 6}).to_csv(sample_path, index=False)
+            task = SimpleNamespace(task_type="regression", metric="RMSE", target="target",
+                                   validation_id="v-test")
+            config = {"audit_indices": [2, 3, 4, 5]}
+            y = self.pd.Series([9.0, 11.0, *truth], index=range(6))
+            publications = [write_publication(root, "m1", [1.0] * 6, score=2.0),
+                            write_publication(root, "m2", [0.0] * 6, score=2.0)]
+            runner = FakeRunner(predictions, {"m1": 2.0, "m2": 2.0})
+            runner.rows = self.np.asarray(config["audit_indices"])
+            publisher = FakePublisher(root / "artifacts", sample_path)
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=200.0)
+            self.assertEqual(info["status"], "ensemble_published", info)
 
 
 class WorkerMemberTests(unittest.TestCase):
