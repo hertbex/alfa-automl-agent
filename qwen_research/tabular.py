@@ -528,10 +528,16 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             prediction = np.expm1(prediction)
         calibration_info = None
         if (kind == "classification" and not needs_probabilities
+                and metric_name == "Macro F1"
                 and probabilities is not None and mode not in ("audit", "forecast_member")):
             # Label metrics: fit per-class multipliers on the out-of-sample
             # validation probabilities and re-predict with them. Rare-class
             # recall under Macro F1 recovers without touching the model.
+            # Metric guard: the multipliers are selected by Macro F1, so they
+            # are fitted only under a Macro F1 metric. Weighted F1/Accuracy
+            # publish plain argmax labels; probability metrics (ROC-AUC,
+            # LogLoss) publish raw probabilities; regression never reaches
+            # this classification policy.
             from .calibration import optimize_class_multipliers
             multipliers, calibrated_score, baseline_score = optimize_class_multipliers(
                 probabilities, y.iloc[valid], classes)

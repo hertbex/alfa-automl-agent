@@ -161,6 +161,145 @@ class ClassificationBlendTests(BlendFixture):
         self.assertFalse(self.output.exists())
 
 
+class MetricGuardBlendTests(BlendFixture):
+    """P1 contract: per-class multipliers are selected by Macro F1, so the
+    fitter may run only under a Macro F1 metric. Weighted F1 (and Accuracy)
+    publish plain argmax labels; probability metrics keep raw probabilities."""
+
+    def probability_publications(self):
+        self.sample_with_ids(4)
+        first = np.array([[.7, .3], [.6, .4], [.7, .3], [.6, .4]])
+        second = np.array([[.4, .6], [.35, .65], [.4, .6], [.35, .65]])
+        one = self.save_candidate("e001", [0, 1, 2, 3], first, first,
+                                  classes=["a", "b"], kind="probabilities")
+        two = self.save_candidate("e002", [0, 1, 2, 3], second, second,
+                                  classes=["a", "b"], kind="probabilities")
+        one["score"] = two["score"] = 1 / 3
+        return [one, two]
+
+    def test_weighted_f1_never_fits_macro_f1_multipliers(self):
+        import pandas as pd
+        from unittest import mock
+        from qwen_research import calibration
+        task = TaskSpec("blend-fixture", "classification", "target", "Weighted F1",
+                        "maximize", "split-v1", ("catboost", "lightgbm"))
+        publications = self.probability_publications()
+        publisher = self.publisher(task, rule=PredictionRule("label", ("a", "b")))
+        truth = pd.Series(["a", "b", "a", "b"])
+        with mock.patch.object(calibration, "optimize_class_multipliers",
+                               wraps=calibration.optimize_class_multipliers) as spy:
+            blend = blend_published_experiments(task, publisher,
+                                                self.probability_publications(), y=truth)
+        self.assertEqual(blend["status"], "ensemble_published", blend)
+        self.assertEqual(spy.call_count, 0)
+        self.assertIsNone(blend["calibration"])
+        values = [row.split(",")[1] for row in
+                  self.output.read_text(encoding="utf-8").strip().splitlines()[1:]]
+        self.assertEqual(values, ["a", "b", "a", "b"])
+
+    def test_macro_f1_still_fits_the_legacy_multipliers(self):
+        import pandas as pd
+        from unittest import mock
+        from qwen_research import calibration
+        task = TaskSpec("blend-fixture", "classification", "target", "Macro F1",
+                        "maximize", "split-v1", ("catboost", "lightgbm"))
+        publications = self.probability_publications()
+        publisher = self.publisher(task, rule=PredictionRule("label", ("a", "b")))
+        truth = pd.Series(["a", "b", "a", "b"])
+        with mock.patch.object(calibration, "optimize_class_multipliers",
+                               wraps=calibration.optimize_class_multipliers) as spy:
+            blend = blend_published_experiments(task, publisher,
+                                                self.probability_publications(), y=truth)
+        self.assertEqual(blend["status"], "ensemble_published", blend)
+        self.assertGreaterEqual(spy.call_count, 1)
+
+
+class MetricGuardWorkerTests(unittest.TestCase):
+    """P1 contract inside tabular._worker: the Macro F1 calibration policy is
+    applied only when the recorded metric is Macro F1. The worker runs in a
+    spawned subprocess, so a parent-process spy cannot observe it; instead we
+    assert on the worker's own policy record diagnostics["calibration"]; it is
+    non-None exactly when the legacy Macro F1 policy ran and improved. The
+    fixture features are pure noise, so argmax collapses to the majority class
+    and the per-class multipliers reliably find a strict Macro F1 improvement.
+    Synthetic fixtures only."""
+
+    def classification_runner(self, root, metric):
+        import numpy as np
+        import pandas as pd
+        from qwen_research.journal import atomic_json
+        from qwen_research.metrics import metric_direction, output_contract
+        from qwen_research.tabular import CatBoostRunner, prepare_data
+        rng = np.random.default_rng(23)
+        target = pd.Series(rng.choice(["a", "b", "c"], size=240, p=[.6, .3, .1]))
+        train = pd.DataFrame({"id": range(240), "x": rng.normal(size=240), "target": target})
+        test = pd.DataFrame({"id": range(1000, 1010), "x": rng.normal(size=10)})
+        train.to_csv(root / "train.csv", index=False)
+        test.to_csv(root / "test.csv", index=False)
+        pd.DataFrame({"id": test["id"], "target": "a"}).to_csv(
+            root / "sample_submission.csv", index=False)
+        config = prepare_data(root, "target", "classification", root / "config.json")
+        config["metric"] = metric
+        config["direction"] = metric_direction(metric)
+        config["output_contract"] = output_contract(
+            ["id", "target"], ["id", "x"], "target", "classification", metric,
+            ["a", "b", "c"])
+        atomic_json(root / "config.json", config)
+        return CatBoostRunner(root / "config.json", root / "experiments", threads=1)
+
+    def test_worker_applies_calibration_only_under_macro_f1(self):
+        import tempfile
+        from pathlib import Path
+        for metric, expect_calibration in (("Macro F1", True),
+                                           ("Weighted F1", False), ("Accuracy", False)):
+            with self.subTest(metric=metric), tempfile.TemporaryDirectory() as d:
+                runner = self.classification_runner(Path(d), metric)
+                parameters = {"iterations": 60, "depth": 4, "learning_rate": 0.1,
+                              "l2_leaf_reg": 3.0}
+                result = runner._launch("fixture", "catboost", parameters, 240,
+                                        champion_score=-1e9)
+                self.assertEqual(result["status"], "succeeded", result.get("error"))
+                calibration = result["diagnostics"]["calibration"]
+                if expect_calibration:
+                    self.assertIsNotNone(
+                        calibration, "the legacy Macro F1 policy must still run")
+                else:
+                    self.assertIsNone(
+                        calibration, f"{metric} must not consume a Macro F1 policy")
+
+    def test_regression_never_calls_the_classification_policy(self):
+        import tempfile
+        from pathlib import Path
+        import numpy as np
+        import pandas as pd
+        from qwen_research.journal import atomic_json
+        from qwen_research.metrics import output_contract
+        from qwen_research.tabular import CatBoostRunner, prepare_data
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rng = np.random.default_rng(23)
+            feature = rng.normal(size=240)
+            train = pd.DataFrame({"id": range(240), "x": feature,
+                                  "target": 3.0 * feature + rng.normal(size=240)})
+            test = pd.DataFrame({"id": range(1000, 1010), "x": rng.normal(size=10)})
+            train.to_csv(root / "train.csv", index=False)
+            test.to_csv(root / "test.csv", index=False)
+            pd.DataFrame({"id": test["id"], "target": 0.0}).to_csv(
+                root / "sample_submission.csv", index=False)
+            config = prepare_data(root, "target", "regression", root / "config.json")
+            config["metric"] = "RMSE"
+            config["direction"] = "minimize"
+            config["output_contract"] = output_contract(
+                ["id", "target"], ["id", "x"], "target", "regression", "RMSE")
+            atomic_json(root / "config.json", config)
+            runner = CatBoostRunner(root / "config.json", root / "experiments", threads=1)
+            result = runner._launch("fixture", "catboost",
+                                    {"iterations": 60, "depth": 4,
+                                     "learning_rate": 0.1}, 240, champion_score=-1e9)
+            self.assertEqual(result["status"], "succeeded", result.get("error"))
+            self.assertIsNone(result["diagnostics"]["calibration"])
+
+
 class FallbackSubmissionTests(BlendFixture):
     def frames(self, directory):
         import pandas as pd
