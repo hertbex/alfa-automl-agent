@@ -1,0 +1,768 @@
+{
+  "phases": {
+    "R1": {
+      "phase": "R1",
+      "seed": 42,
+      "threads": 8,
+      "versions": {
+        "numpy": "1.26.4",
+        "scipy": "1.12.0",
+        "pandas": "2.2.3",
+        "scikit-learn": "1.5.2",
+        "catboost": "1.2.8",
+        "lightgbm": "4.6.0",
+        "xgboost": "2.1.4",
+        "psutil": "6.1.1"
+      },
+      "time_column": "Year_Factor",
+      "rows": 53308,
+      "source_sha": "92e29a4822293bca66187f44011b7370bedab985",
+      "working_diff_sha256": "119f9a7a46035b8d6530e9313a59149b6248d26a8016d1d552e1c6b650083c4f",
+      "train_sha256": "096dac951cf44fade5417ddd0465c41beee3009663dbea34e8d464a4d3c7f775",
+      "results": [
+        {
+          "family": "lightgbm",
+          "variant": "control",
+          "parent": null,
+          "period": 4.0,
+          "split_id": "b6e178688ecba78449a394c5f007bda106ea66ff956b7d1e3308ae775cb44f97",
+          "fit_rows": 22054,
+          "valid_rows": 12946,
+          "rmse": 47.337206567856015,
+          "iterations": 27,
+          "seconds": 7.004538167035207,
+          "rss_mb_after_fit": 398.546875,
+          "parameters": {
+            "n_estimators": 2000,
+            "num_leaves": 127,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 10.0,
+            "eb_max": 10.0,
+            "statistics_rows": 22054
+          },
+          "two_stage": null
+        },
+        {
+          "family": "lightgbm",
+          "variant": "loo_eb",
+          "parent": null,
+          "period": 4.0,
+          "split_id": "b6e178688ecba78449a394c5f007bda106ea66ff956b7d1e3308ae775cb44f97",
+          "fit_rows": 22054,
+          "valid_rows": 12946,
+          "rmse": 40.174525668282406,
+          "iterations": 88,
+          "seconds": 8.864168042084202,
+          "rss_mb_after_fit": 305.40625,
+          "parameters": {
+            "n_estimators": 2000,
+            "num_leaves": 127,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.19396311594402968,
+            "eb_max": 2.4164570404807817,
+            "statistics_rows": 22054
+          },
+          "two_stage": null
+        },
+        {
+          "family": "lightgbm",
+          "variant": "control",
+          "parent": null,
+          "period": 5.0,
+          "split_id": "b100c39b972408f31e7e91c5e8f1d9b14cdc0fc70a115e3046324bef0db08859",
+          "fit_rows": 35000,
+          "valid_rows": 18308,
+          "rmse": 47.570165022230654,
+          "iterations": 27,
+          "seconds": 7.6441699580755085,
+          "rss_mb_after_fit": 367.421875,
+          "parameters": {
+            "n_estimators": 2000,
+            "num_leaves": 127,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 10.0,
+            "eb_max": 10.0,
+            "statistics_rows": 35000
+          },
+          "two_stage": null
+        },
+        {
+          "family": "lightgbm",
+          "variant": "loo_eb",
+          "parent": null,
+          "period": 5.0,
+          "split_id": "b100c39b972408f31e7e91c5e8f1d9b14cdc0fc70a115e3046324bef0db08859",
+          "fit_rows": 35000,
+          "valid_rows": 18308,
+          "rmse": 41.789298635507414,
+          "iterations": 82,
+          "seconds": 8.879418459022418,
+          "rss_mb_after_fit": 325.96875,
+          "parameters": {
+            "n_estimators": 2000,
+            "num_leaves": 127,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.1882041295228314,
+            "eb_max": 2.3178558533366904,
+            "statistics_rows": 35000
+          },
+          "two_stage": null
+        },
+        {
+          "family": "catboost",
+          "variant": "control",
+          "parent": null,
+          "period": 4.0,
+          "split_id": "b6e178688ecba78449a394c5f007bda106ea66ff956b7d1e3308ae775cb44f97",
+          "fit_rows": 22054,
+          "valid_rows": 12946,
+          "rmse": 50.93298141686436,
+          "iterations": 16,
+          "seconds": 5.331515291938558,
+          "rss_mb_after_fit": 540.453125,
+          "parameters": {
+            "iterations": 2000,
+            "depth": 8,
+            "learning_rate": 0.05,
+            "l2_leaf_reg": 3.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 10.0,
+            "eb_max": 10.0,
+            "statistics_rows": 22054
+          },
+          "two_stage": null
+        },
+        {
+          "family": "catboost",
+          "variant": "loo_eb",
+          "parent": null,
+          "period": 4.0,
+          "split_id": "b6e178688ecba78449a394c5f007bda106ea66ff956b7d1e3308ae775cb44f97",
+          "fit_rows": 22054,
+          "valid_rows": 12946,
+          "rmse": 42.886497945178974,
+          "iterations": 49,
+          "seconds": 5.606326250126585,
+          "rss_mb_after_fit": 622.40625,
+          "parameters": {
+            "iterations": 2000,
+            "depth": 8,
+            "learning_rate": 0.05,
+            "l2_leaf_reg": 3.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.19396311594402968,
+            "eb_max": 2.4164570404807817,
+            "statistics_rows": 22054
+          },
+          "two_stage": null
+        },
+        {
+          "family": "catboost",
+          "variant": "control",
+          "parent": null,
+          "period": 5.0,
+          "split_id": "b100c39b972408f31e7e91c5e8f1d9b14cdc0fc70a115e3046324bef0db08859",
+          "fit_rows": 35000,
+          "valid_rows": 18308,
+          "rmse": 50.59075088092787,
+          "iterations": 20,
+          "seconds": 5.8120723341125995,
+          "rss_mb_after_fit": 612.921875,
+          "parameters": {
+            "iterations": 2000,
+            "depth": 8,
+            "learning_rate": 0.05,
+            "l2_leaf_reg": 3.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 10.0,
+            "eb_max": 10.0,
+            "statistics_rows": 35000
+          },
+          "two_stage": null
+        },
+        {
+          "family": "catboost",
+          "variant": "loo_eb",
+          "parent": null,
+          "period": 5.0,
+          "split_id": "b100c39b972408f31e7e91c5e8f1d9b14cdc0fc70a115e3046324bef0db08859",
+          "fit_rows": 35000,
+          "valid_rows": 18308,
+          "rmse": 42.5146086330598,
+          "iterations": 57,
+          "seconds": 6.522972792154178,
+          "rss_mb_after_fit": 611.078125,
+          "parameters": {
+            "iterations": 2000,
+            "depth": 8,
+            "learning_rate": 0.05,
+            "l2_leaf_reg": 3.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.1882041295228314,
+            "eb_max": 2.3178558533366904,
+            "statistics_rows": 35000
+          },
+          "two_stage": null
+        }
+      ]
+    },
+    "R2": {
+      "phase": "R2",
+      "seed": 42,
+      "threads": 8,
+      "versions": {
+        "numpy": "1.26.4",
+        "scipy": "1.12.0",
+        "pandas": "2.2.3",
+        "scikit-learn": "1.5.2",
+        "catboost": "1.2.8",
+        "lightgbm": "4.6.0",
+        "xgboost": "2.1.4",
+        "psutil": "6.1.1"
+      },
+      "time_column": "Year_Factor",
+      "rows": 53308,
+      "source_sha": "92e29a4822293bca66187f44011b7370bedab985",
+      "working_diff_sha256": "dfe12cb05726d662b30ae1e7b87a215e8060b15710a5e9f2fc57da289f4e2b1a",
+      "train_sha256": "096dac951cf44fade5417ddd0465c41beee3009663dbea34e8d464a4d3c7f775",
+      "results": [
+        {
+          "family": "lightgbm",
+          "variant": "loo_eb",
+          "parent": "loo_eb",
+          "period": 4.0,
+          "split_id": "b6e178688ecba78449a394c5f007bda106ea66ff956b7d1e3308ae775cb44f97",
+          "fit_rows": 22054,
+          "valid_rows": 12946,
+          "rmse": 40.174525668282406,
+          "iterations": 88,
+          "seconds": 12.250596458092332,
+          "rss_mb_after_fit": 351.0625,
+          "parameters": {
+            "n_estimators": 2000,
+            "num_leaves": 127,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.19396311594402968,
+            "eb_max": 2.4164570404807817,
+            "statistics_rows": 22054
+          },
+          "two_stage": null
+        },
+        {
+          "family": "lightgbm",
+          "variant": "two_stage",
+          "parent": "loo_eb",
+          "period": 4.0,
+          "split_id": "b6e178688ecba78449a394c5f007bda106ea66ff956b7d1e3308ae775cb44f97",
+          "fit_rows": 22054,
+          "valid_rows": 12946,
+          "rmse": 35.391941278066504,
+          "iterations": 21,
+          "seconds": 41.076727790990844,
+          "rss_mb_after_fit": 272.90625,
+          "parameters": {
+            "n_estimators": 2000,
+            "num_leaves": 127,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.19396311594402968,
+            "eb_max": 2.4164570404807817,
+            "statistics_rows": 22054
+          },
+          "two_stage": {
+            "active": true,
+            "l1_algorithm": "lightgbm",
+            "l1_iterations": 177,
+            "l1_folds": 3,
+            "l1_columns": 63,
+            "dropped_target_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "f0_train_mean": 87.55940377524912,
+            "f0_test_mean": 92.37267710044324,
+            "seconds": 31.462,
+            "mode": "hybrid",
+            "warm_train_rows": 48245,
+            "cold_train_rows": 5063,
+            "warm_test_rows": 16289
+          }
+        },
+        {
+          "family": "lightgbm",
+          "variant": "loo_eb",
+          "parent": "loo_eb",
+          "period": 5.0,
+          "split_id": "b100c39b972408f31e7e91c5e8f1d9b14cdc0fc70a115e3046324bef0db08859",
+          "fit_rows": 35000,
+          "valid_rows": 18308,
+          "rmse": 41.789298635507414,
+          "iterations": 82,
+          "seconds": 13.540214791893959,
+          "rss_mb_after_fit": 351.171875,
+          "parameters": {
+            "n_estimators": 2000,
+            "num_leaves": 127,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.1882041295228314,
+            "eb_max": 2.3178558533366904,
+            "statistics_rows": 35000
+          },
+          "two_stage": null
+        },
+        {
+          "family": "lightgbm",
+          "variant": "two_stage",
+          "parent": "loo_eb",
+          "period": 5.0,
+          "split_id": "b100c39b972408f31e7e91c5e8f1d9b14cdc0fc70a115e3046324bef0db08859",
+          "fit_rows": 35000,
+          "valid_rows": 18308,
+          "rmse": 53.520395956062025,
+          "iterations": 2,
+          "seconds": 91.61539741698653,
+          "rss_mb_after_fit": 224.15625,
+          "parameters": {
+            "n_estimators": 2000,
+            "num_leaves": 127,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.1882041295228314,
+            "eb_max": 2.3178558533366904,
+            "statistics_rows": 35000
+          },
+          "two_stage": {
+            "active": true,
+            "l1_algorithm": "lightgbm",
+            "l1_iterations": 529,
+            "l1_folds": 3,
+            "l1_columns": 63,
+            "dropped_target_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "f0_train_mean": 88.81022477372656,
+            "f0_test_mean": 90.24331352467534,
+            "seconds": 80.548,
+            "mode": "hybrid",
+            "warm_train_rows": 49916,
+            "cold_train_rows": 3392,
+            "warm_test_rows": 18852
+          }
+        }
+      ]
+    },
+    "R3": {
+      "phase": "R3",
+      "seed": 42,
+      "threads": 8,
+      "versions": {
+        "numpy": "1.26.4",
+        "scipy": "1.12.0",
+        "pandas": "2.2.3",
+        "scikit-learn": "1.5.2",
+        "catboost": "1.2.8",
+        "lightgbm": "4.6.0",
+        "xgboost": "2.1.4",
+        "psutil": "6.1.1"
+      },
+      "time_column": "Year_Factor",
+      "rows": 53308,
+      "source_sha": "92e29a4822293bca66187f44011b7370bedab985",
+      "working_diff_sha256": "2b00626591f6189f8e36c5c505033ab596c7afca84d1cfcd0bc95aec3b8d007e",
+      "train_sha256": "096dac951cf44fade5417ddd0465c41beee3009663dbea34e8d464a4d3c7f775",
+      "results": [
+        {
+          "family": "lightgbm",
+          "variant": "loo_eb",
+          "parent": "loo_eb",
+          "period": 4.0,
+          "split_id": "b6e178688ecba78449a394c5f007bda106ea66ff956b7d1e3308ae775cb44f97",
+          "fit_rows": 22054,
+          "valid_rows": 12946,
+          "rmse": 40.174525668282406,
+          "iterations": 88,
+          "seconds": 13.503825208172202,
+          "rss_mb_after_fit": 391.890625,
+          "parameters": {
+            "n_estimators": 2000,
+            "num_leaves": 127,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.19396311594402968,
+            "eb_max": 2.4164570404807817,
+            "statistics_rows": 22054
+          },
+          "two_stage": null
+        },
+        {
+          "family": "lightgbm",
+          "variant": "capacity",
+          "parent": "loo_eb",
+          "period": 4.0,
+          "split_id": "b6e178688ecba78449a394c5f007bda106ea66ff956b7d1e3308ae775cb44f97",
+          "fit_rows": 22054,
+          "valid_rows": 12946,
+          "rmse": 40.262975503468645,
+          "iterations": 108,
+          "seconds": 21.447109458968043,
+          "rss_mb_after_fit": 182.15625,
+          "parameters": {
+            "n_estimators": 3000,
+            "num_leaves": 255,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.19396311594402968,
+            "eb_max": 2.4164570404807817,
+            "statistics_rows": 22054
+          },
+          "two_stage": null
+        },
+        {
+          "family": "lightgbm",
+          "variant": "loo_eb",
+          "parent": "loo_eb",
+          "period": 5.0,
+          "split_id": "b100c39b972408f31e7e91c5e8f1d9b14cdc0fc70a115e3046324bef0db08859",
+          "fit_rows": 35000,
+          "valid_rows": 18308,
+          "rmse": 41.789298635507414,
+          "iterations": 82,
+          "seconds": 13.347151750000194,
+          "rss_mb_after_fit": 247.640625,
+          "parameters": {
+            "n_estimators": 2000,
+            "num_leaves": 127,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.1882041295228314,
+            "eb_max": 2.3178558533366904,
+            "statistics_rows": 35000
+          },
+          "two_stage": null
+        },
+        {
+          "family": "lightgbm",
+          "variant": "capacity",
+          "parent": "loo_eb",
+          "period": 5.0,
+          "split_id": "b100c39b972408f31e7e91c5e8f1d9b14cdc0fc70a115e3046324bef0db08859",
+          "fit_rows": 35000,
+          "valid_rows": 18308,
+          "rmse": 41.81572087358128,
+          "iterations": 83,
+          "seconds": 19.216484874952585,
+          "rss_mb_after_fit": 229.171875,
+          "parameters": {
+            "n_estimators": 3000,
+            "num_leaves": 255,
+            "learning_rate": 0.03,
+            "min_child_samples": 20,
+            "feature_fraction": 0.7,
+            "bagging_fraction": 0.8,
+            "reg_lambda": 5.0
+          },
+          "panel": {
+            "active": true,
+            "policy": "outer_train_only; leave_one_row_out; strict_past_lags",
+            "key_columns": [
+              "floor_area"
+            ],
+            "signature": 0.8585015382306596,
+            "added_columns": [
+              "entity_v2__mean",
+              "entity_v2__std",
+              "entity_v2__count"
+            ],
+            "eb_min": 0.1882041295228314,
+            "eb_max": 2.3178558533366904,
+            "statistics_rows": 35000
+          },
+          "two_stage": null
+        }
+      ]
+    }
+  },
+  "smoke": {
+    "exit_code": 0,
+    "seconds": 80.73310012510046
+  },
+  "csv_check": {
+    "rows": 22449,
+    "columns": [
+      "id",
+      "site_eui"
+    ],
+    "finite": true,
+    "ids_preserved": true
+  },
+  "llm_usage": {
+    "completion_tokens": 0,
+    "prompt_tokens": 0,
+    "requests": 0,
+    "usage_responses": 0
+  },
+  "blend": {
+    "audit_scores": {
+      "e000": 45.976890149564966,
+      "e001": 46.362729222717014
+    },
+    "ensemble_audit_score": 42.873966775642515,
+    "experiment_id": "forecast-blend",
+    "members": [
+      "e000",
+      "e001"
+    ],
+    "reason": null,
+    "single_audit_score": 45.976890149564966,
+    "status": "ensemble_published",
+    "weights": [
+      0.5020892390274887,
+      0.4979107609725113
+    ]
+  },
+  "zip_sha256": "227f28302a7eed6a8d53a07bcefa32a1ae99fb6d205b1593d5d96a39cfea8906",
+  "pytest": {
+    "passed": 277,
+    "skipped": 5,
+    "subtests_passed": 95,
+    "seconds": 80.83
+  },
+  "flags": {
+    "panel_research_v2": true,
+    "panel_two_stage": false,
+    "capacity_3000_255": false
+  }
+}

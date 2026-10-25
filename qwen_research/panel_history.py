@@ -130,8 +130,8 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
         within = float(ss_g.sum())
         a2sq = float((n_g * (S_g / n_g) ** 2).sum())
         n2_total = float((n_g ** 2).sum())
-        g = lookup
-        y_i = y[g]
+        g = group[lookup]
+        y_i = y[lookup]
         singleton = n_g[g] <= 1.0
         n = n_g[g] - 1.0
         S_q = S_g[g] - y_i
@@ -173,13 +173,15 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
                 # availability while keeping its own label out. Fold blocks
                 # would drop whole entities when rows are stored grouped.
                 y_all = table.y.to_numpy(dtype="float64")
-                codes = pd.factorize(np.concatenate([table.key.to_numpy(),
-                    query_key.iloc[queries].to_numpy()]), sort=False)[0]
-                lookup = codes[len(table):]
-                in_group = lookup < len(table)
-                safe = np.where(in_group, lookup, 0)
-                own = y_all[safe]
+                # Group codes index group aggregates, never individual labels.
+                # Every query here is a row of the sorted statistics pool.
+                row_positions = np.searchsorted(outside, queries)
+                if not np.array_equal(outside[row_positions], queries):
+                    raise ValueError('LOO queries must belong to the statistics pool')
                 group_of = pd.factorize(table.key.to_numpy(), sort=False)[0]
+                safe = group_of[row_positions]
+                in_group = np.ones(len(queries), dtype=bool)
+                own = y_all[row_positions]
                 k = int(group_of.max()) + 1
                 n_g = np.bincount(group_of, minlength=k).astype("float64")
                 S_g = np.bincount(group_of, weights=y_all, minlength=k)
@@ -198,7 +200,7 @@ def add_panel_history(train, test, y, config, *, adaptive=True, lags=False):
                 prior_row = (pool_total - np.where(in_group, own, 0.0)) / max(pool_n - 1.0, 1.0)
                 spread = (pool_sq - np.where(in_group, own ** 2, 0.0)) - prior_row ** 2 * (pool_n - 1.0)
                 std_row = np.sqrt(np.maximum(spread / max(pool_n - 2.0, 1.0), 0.0))
-                m = eb_strength_rows(table, safe) if adaptive else np.full(len(queries), 10.0)
+                m = eb_strength_rows(table, row_positions) if adaptive else np.full(len(queries), 10.0)
                 strengths.extend([float(np.min(m)), float(np.max(m))])
                 base = prior_row
                 fallback = std_row

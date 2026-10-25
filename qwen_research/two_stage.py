@@ -198,7 +198,7 @@ def hybrid_init_scores(x, xt, labels, pool, algorithm, parameters,
         labels.iloc[pool], None, None, x_l1, xt_l1,
         categorical_columns, threads=threads, seed=seed)
     l1_train = np.zeros(len(x), dtype="float64")
-    l1_train[pool] = _predict_any(algorithm, "regression", prep, model, x_l1.iloc[pool])
+    l1_train[pool] = l1_pool
     outside = np.setdiff1d(np.arange(len(x)), pool)
     if len(outside):
         l1_train[outside] = _predict_any(algorithm, "regression", prep, model,

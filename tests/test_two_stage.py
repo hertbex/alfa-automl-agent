@@ -180,6 +180,23 @@ class HybridInitScoreTests(unittest.TestCase):
         self.assertFalse(info["active"])
         np.testing.assert_array_equal(f0, np.zeros(len(x)))
 
+    def test_cold_training_rows_use_saved_oof_not_full_fit_predictions(self):
+        from unittest.mock import patch
+        import qwen_research.two_stage as stage
+        x,xt,y=self.fixture(rows=100)
+        x['entity_v2__count']=0
+        pool=np.arange(60)
+        def fit(*args,**kwargs):
+            return None,set(args[3].index),20,None
+        def predict(algorithm,kind,prep,model,frame):
+            return np.asarray([999. if i in model else 7. for i in frame.index])
+        with patch.object(stage,'_fit_any',fit), patch.object(stage,'_predict_any',predict), \
+                patch.object(stage,'_last_iterations',return_value=20):
+            f0,_,info=stage.hybrid_init_scores(x,xt,y,pool,'lightgbm',
+                self.l1_parameters(),['facility_type'],threads=2,seed=5)
+        self.assertTrue(info['active'])
+        np.testing.assert_array_equal(f0[pool],np.full(len(pool),7.))
+
     def test_missing_eb_columns_deactivate_the_stage(self):
         if "lightgbm" not in AVAILABLE:
             self.skipTest("lightgbm unavailable")

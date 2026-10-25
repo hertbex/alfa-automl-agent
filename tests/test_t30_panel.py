@@ -46,6 +46,16 @@ class PanelHistoryTests(unittest.TestCase):
         _,out,_=add_panel_history(x,test,y,c,lags=True)
         self.assertAlmostEqual(out.entity_v2__last.iloc[0],20.)
         self.assertAlmostEqual(out.entity_v2__last.iloc[1],30.)
+    def test_loo_excludes_own_label_beyond_first_group_and_sparse_pool(self):
+        x,y,c=self.fixture()
+        c['train_indices']=[i for i in range(1000) if i%5 != 4]
+        a,_,_=add_panel_history(x,x.iloc[:3].copy(),y,c)
+        for row in (1,7,158,997):
+            yy=y.copy();yy.iloc[row]+=100000
+            b,_,_=add_panel_history(x,x.iloc[:3].copy(),yy,c)
+            np.testing.assert_allclose(a.filter(like='entity_v2__').iloc[row],
+                                       b.filter(like='entity_v2__').iloc[row],rtol=1e-5,atol=1e-4)
+            self.assertEqual(a.entity_v2__count.iloc[row],3)
     def test_temporal_oof_retains_past_fit_indices(self):
         from qwen_research.tabular import build_oof_folds
         time=np.repeat(np.arange(6),5)
