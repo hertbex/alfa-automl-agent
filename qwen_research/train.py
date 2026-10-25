@@ -97,6 +97,7 @@ def main(argv=None):
     parser.add_argument("--skip-audit", action="store_true")
     parser.add_argument("--adaptive-baseline", action="store_true")
     parser.add_argument("--panel-research-v2", action="store_true", help="Opt-in measured forecast-period panel policy")
+    parser.add_argument("--postprocess-f1-bias", action="store_true", help="Opt-in classification label policy (temperature + per-class log-delta)")
     parser.add_argument("--curriculum", choices=("on", "off"), default=None,
                         help="T24: serve deterministic curriculum presets first (default on); "
                              "'off' runs live-LLM-only research (env AUTOML_CURRICULUM=off works too)")
@@ -137,6 +138,14 @@ def main(argv=None):
     print("REAL RUN", run, flush=True)
     config = prepare_data(args.data, args.target, args.task_type, config_path,
         group_column=args.group_column, time_column=args.time_column, panel_research_v2=args.panel_research_v2)
+    if args.postprocess_f1_bias:
+        # Opt-in label post-processing; classification only, gate is inside
+        # the worker (adopted only when it beats the legacy calibration on
+        # the same validation rows).
+        if args.task_type != "classification":
+            raise DataError("--postprocess-f1-bias requires --task-type classification")
+        config["postprocess_f1_bias"] = True
+        atomic_json(config_path, config)
     baseline_parameters = dict(DEFAULT_PARAMETERS)
     if args.adaptive_baseline and args.task_type == "classification" and metric == "Macro F1":
         counts = config["feature_summary"]["target_summary_development_only"]["class_counts"]

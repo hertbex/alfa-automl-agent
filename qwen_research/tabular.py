@@ -535,7 +535,33 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             from .calibration import optimize_class_multipliers
             multipliers, calibrated_score, baseline_score = optimize_class_multipliers(
                 probabilities, y.iloc[valid], classes)
-            if calibrated_score > baseline_score + 1e-9:
+            use_multipliers = calibrated_score > baseline_score + 1e-9
+            policy = None
+            if config.get("postprocess_f1_bias"):
+                # Opt-in generalization of the legacy policy: per-class
+                # log-delta plus temperature, fitted on the same validation
+                # rows; adopted only when it scores strictly better here.
+                from .postprocessing import fit_policy, predict_labels
+                candidate = fit_policy(probabilities, y.iloc[valid], classes,
+                                       method="f1_bias")
+                from sklearn.metrics import f1_score
+                candidate_labels = predict_labels(probabilities, classes, candidate)
+                candidate_score = float(f1_score(
+                    [str(value) for value in y.iloc[valid]], candidate_labels,
+                    labels=[str(value) for value in classes], average="macro",
+                    zero_division=0))
+                current = calibrated_score if use_multipliers else baseline_score
+                if candidate_score > current + 1e-9:
+                    policy = {"method": "f1_bias",
+                              "temperature": float(candidate["temperature"]),
+                              "delta": [float(value) for value in candidate["delta"]],
+                              "classes": [str(value) for value in classes]}
+                    prediction = candidate_labels
+                    calibration_info = {"fitted_on": "validation_rows",
+                                        "policy": policy,
+                                        "macro_f1_raw": round(float(baseline_score), 6),
+                                        "macro_f1_policy": round(float(candidate_score), 6)}
+            if policy is None and use_multipliers:
                 from .calibration import calibrated_argmax
                 prediction = calibrated_argmax(probabilities, classes, multipliers)
                 calibration_info = {"fitted_on": "validation_rows",
@@ -646,12 +672,23 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             if kind == "regression" and log_target:
                 test_prediction = np.expm1(test_prediction)
             if calibration_info is not None and test_probabilities is not None:
-                # The champion's submission uses the multipliers fitted on the
-                # validation rows: rare classes keep their boosted recall.
-                multiplier_vector = np.asarray(
-                    [calibration_info["multipliers"][str(label)] for label in classes],
-                    dtype="float64")
-                test_probabilities = test_probabilities * multiplier_vector
+                policy = calibration_info.get("policy")
+                if policy is not None:
+                    # f1_bias decision in log space: argmax of the rescaled
+                    # matrix equals predict_labels, label templates only
+                    # consume argmax.
+                    logs = np.log(np.clip(test_probabilities, 1e-12, 1.0)) \
+                        / float(policy["temperature"]) \
+                        + np.asarray(policy["delta"], dtype="float64")
+                    test_probabilities = np.exp(logs)
+                else:
+                    # The champion's submission uses the multipliers fitted on
+                    # the validation rows: rare classes keep their boosted
+                    # recall.
+                    multiplier_vector = np.asarray(
+                        [calibration_info["multipliers"][str(label)] for label in classes],
+                        dtype="float64")
+                    test_probabilities = test_probabilities * multiplier_vector
             # The output contract (train.py stores it in data-config.json) decides
             # which template columns are filled; multiclass probability templates
             # get one column per class instead of argmax labels.
