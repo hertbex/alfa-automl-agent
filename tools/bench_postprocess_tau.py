@@ -76,11 +76,148 @@ def macro_f1(truth, prediction, order):
                           zero_division=0))
 
 
+def _production_preset():
+    """Champion classification lightgbm preset (planner curriculum #1)."""
+    from qwen_research.algorithms import available_algorithms
+    from qwen_research.planner import build_curriculum
+    for hypothesis in build_curriculum("classification", set(available_algorithms())):
+        if hypothesis.algorithm == "lightgbm":
+            return dict(hypothesis.parameters)
+    raise RuntimeError("no lightgbm classification preset found")
+
+
+def predict_raw_production(parameters, class_weight_power, x_aug, y, fit_rows,
+                           eval_rows, cat, threads, seed, eval_y=None,
+                           n_estimators_override=None):
+    """Production-like fit on feature-augmented frames: the preset's own
+    parameters and class_weight_power; early stopping on the inner validation
+    (eval_y) mirrors the production development-validation stop; the final
+    refit uses the recorded iteration count (no eval), like the champion
+    candidate refit."""
+    import lightgbm as lgb
+    from qwen_research.algorithms import (TablePreprocessor, _PREPROCESSING,
+                                          power_class_weights)
+    from qwen_research.metrics import align_probability_matrix
+    params = dict(parameters)
+    if n_estimators_override is not None:
+        params["n_estimators"] = int(n_estimators_override)
+    fit_x, fit_y = x_aug.iloc[fit_rows], y.iloc[fit_rows]
+    weights = power_class_weights(fit_y, class_weight_power)
+    prep = TablePreprocessor(cat, **_PREPROCESSING["lightgbm"]).fit(fit_x, (x_aug, x_aug))
+    model = lgb.LGBMClassifier(random_state=seed, n_jobs=threads, verbosity=-1,
+                               **{**params, "class_weight": None})
+    if eval_y is not None:
+        model.fit(prep.transform(fit_x), fit_y.astype(str), sample_weight=weights,
+                  eval_set=[(prep.transform(x_aug.iloc[eval_rows]),
+                             eval_y.astype(str))],
+                  callbacks=[lgb.early_stopping(100, verbose=False)])
+    else:
+        model.fit(prep.transform(fit_x), fit_y.astype(str), sample_weight=weights)
+    probabilities = model.predict_proba(prep.transform(x_aug.iloc[eval_rows]))
+    canonical = sorted(y.astype(str).unique())
+    aligned = align_probability_matrix(probabilities, [str(v) for v in model.classes_],
+                                       canonical)
+    trees = getattr(model, "best_iteration_", None) or model.n_estimators
+    return aligned, int(trees)
+
+
+def run_seed_production(seed, args, x, xt, y, cat, order, out):
+    """C3: the champion preset (real parameters, class_weight_power and the
+    four feature blocks) under the corrected nested protocol. Supervised
+    block statistics come from config['train_indices'] (fit pool only), the
+    same fallback the production worker relies on."""
+    from qwen_research import postprocessing as pp
+    from qwen_research.features import build_feature_frame
+    started = time.monotonic()
+    preset = _production_preset()
+    blocks = list(preset.get("feature_blocks", []))
+    class_weight_power = float(preset.get("class_weight_power", 0.5))
+    model_params = {key: value for key, value in preset.items()
+                    if key not in ("feature_blocks", "class_weight_power")}
+    dev, audit = stratified_split(y.to_numpy(), args.audit_fraction, seed)
+    fold_ids = pp._stratified_folds(y.iloc[dev].to_numpy(), INNER_FOLDS, seed + 1)
+    fold_full = np.full(len(y), -1, dtype="int64")
+    fold_full[dev] = fold_ids
+    oof = np.full((len(dev), len(order)), np.nan)
+    best_iterations = []
+    for fold in range(INNER_FOLDS):
+        fit_rows = dev[fold_ids != fold]
+        eval_rows = dev[fold_ids == fold]
+        fold_config = {"train_indices": list(map(int, fit_rows)),
+                       "valid_indices": list(map(int, eval_rows)), "seed": seed}
+        x_aug, _xt_aug, _info = build_feature_frame(x, xt, y, fold_config, blocks)
+        probabilities, trees = predict_raw_production(
+            model_params, class_weight_power, x_aug, y, fit_rows, eval_rows,
+            cat, args.threads, seed, eval_y=y.iloc[eval_rows])
+        oof[fold_ids == fold] = probabilities
+        best_iterations.append(trees)
+        print(f"seed {seed} production fold {fold + 1}/{INNER_FOLDS} done "
+              f"trees={trees}", flush=True)
+    truth_dev = y.iloc[dev].to_numpy().astype(str)
+    policies = {}
+    for method in ("noop", "tau", "bias", "legacy_multipliers", "f1_bias",
+                   "temperature", "bcts"):
+        policies[method] = pp.fit_policy(oof, truth_dev, order, method=method, seed=seed)
+    final_config = {"train_indices": list(map(int, dev)),
+                    "valid_indices": list(map(int, audit)), "seed": seed}
+    x_aug, _xt_aug, _info = build_feature_frame(x, xt, y, final_config, blocks)
+    final_trees = max(best_iterations)
+    audit_p, used_trees = predict_raw_production(
+        model_params, class_weight_power, x_aug, y, dev, audit,
+        cat, args.threads, seed, n_estimators_override=final_trees)
+    print(f"seed {seed} production final fit trees={used_trees}", flush=True)
+    truth_audit = y.iloc[audit].to_numpy().astype(str)
+    results = {}
+    for method, policy in policies.items():
+        labels = pp.predict_labels(audit_p, order, policy)
+        results[method] = {"audit_macro_f1": macro_f1(truth_audit, labels, order),
+                           "selection_macro_f1": policy.get("selection_macro_f1"),
+                           "selection_macro_f1_raw": policy.get("selection_macro_f1_raw"),
+                           "tau": policy.get("tau", 0.0),
+                           "temperature": policy.get("temperature"),
+                           "delta": policy.get("delta")}
+        if method in ("noop", "tau", "legacy_multipliers", "bias", "f1_bias"):
+            results[method]["per_class"] = pp.per_class_report(truth_audit, labels, order)
+            results[method]["confusion"] = pp.confusion_matrix(truth_audit, labels, order)
+    manifest = {"role": "production_like_audit", "seed": seed,
+                "algorithm": "lightgbm", "parameters": model_params,
+                "feature_blocks": blocks, "class_weight_power": class_weight_power,
+                "fold_best_iterations": best_iterations,
+                "final_trees": int(used_trees),
+                "early_stopping_rounds": 100, "classes": order,
+                "n_development": int(len(dev)), "n_audit": int(len(audit)),
+                "n_features_raw": int(x.shape[1]),
+                "split_sha256": {"dev": index_hash(dev), "audit": index_hash(audit),
+                                 "fold_full": index_hash(fold_full),
+                                 "y_dev": index_hash(y.iloc[dev].to_numpy().astype(str)),
+                                 "y_audit": index_hash(truth_audit)},
+                "duration_s": round(time.monotonic() - started, 2)}
+    (out / f"manifest_seed{seed}_production.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    per_seed = {"seed": seed, "results": results, "manifest": manifest}
+    (out / f"summary_seed{seed}_production.json").write_text(
+        json.dumps(per_seed, indent=2) + "\n", encoding="utf-8")
+    return per_seed
+
+
+def index_hash(*arrays):
+    """Stable SHA256 over raw index/label arrays for split provenance."""
+    import hashlib
+    hasher = hashlib.sha256()
+    for array in arrays:
+        hasher.update(np.ascontiguousarray(np.asarray(array)).tobytes())
+        hasher.update(b"|")
+    return hasher.hexdigest()
+
+
 def run_seed(seed, args, x, xt, y, cat, order, out):
     from qwen_research import postprocessing as pp
     started = time.monotonic()
     dev, audit = stratified_split(y.to_numpy(), args.audit_fraction, seed)
     fold_ids = pp._stratified_folds(y.iloc[dev].to_numpy(), INNER_FOLDS, seed + 1)
+    # Full-length fold map: dev rows carry their inner fold id, audit rows -1.
+    fold_full = np.full(len(y), -1, dtype="int64")
+    fold_full[dev] = fold_ids
     oof = np.full((len(dev), len(order)), np.nan)
     for fold in range(INNER_FOLDS):
         fit_rows = dev[fold_ids != fold]
@@ -103,18 +240,25 @@ def run_seed(seed, args, x, xt, y, cat, order, out):
         results[method] = {"audit_macro_f1": macro_f1(truth_audit, labels, order),
                            "selection_macro_f1": policy.get("selection_macro_f1"),
                            "selection_macro_f1_raw": policy.get("selection_macro_f1_raw"),
-                           "tau": policy.get("tau", 0.0)}
-        if method in ("noop", "tau", "legacy_multipliers", "bias"):
+                           "tau": policy.get("tau", 0.0),
+                           "temperature": policy.get("temperature"),
+                           "delta": policy.get("delta")}
+        if method in ("noop", "tau", "legacy_multipliers", "bias", "f1_bias"):
             results[method]["per_class"] = pp.per_class_report(truth_audit, labels, order)
             results[method]["confusion"] = pp.confusion_matrix(truth_audit, labels, order)
     bundle = out / f"prediction_bundle_seed{seed}.npz"
-    np.savez(bundle, rows=audit.astype("int64"), fold_ids=fold_ids,
-             classes=np.asarray(order), prediction=audit_p)
+    np.savez(bundle, rows=audit.astype("int64"), dev=dev.astype("int64"),
+             fold_full=fold_full, classes=np.asarray(order), prediction=audit_p)
     manifest = {"role": "audit_raw_probabilities", "seed": seed,
                 "algorithm": args.algorithm, "parameters": BASE_PARAMETERS,
                 "class_weight_power": CLASS_WEIGHT_POWER,
                 "calibration_applied": False, "classes": order,
                 "n_development": int(len(dev)), "n_audit": int(len(audit)),
+                "n_features": int(x.shape[1]),
+                "split_sha256": {"dev": index_hash(dev), "audit": index_hash(audit),
+                                 "fold_full": index_hash(fold_full),
+                                 "y_dev": index_hash(y.iloc[dev].to_numpy().astype(str)),
+                                 "y_audit": index_hash(truth_audit)},
                 "duration_s": round(time.monotonic() - started, 2)}
     (out / f"manifest_seed{seed}.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -132,6 +276,8 @@ def main():
     parser.add_argument("--audit-fraction", type=float, default=0.2)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--output", default="work/round3_c")
+    parser.add_argument("--mode", choices=("surrogate", "production"),
+                        default="surrogate")
     args = parser.parse_args()
     from qwen_research.tabular import load_frames
     out = Path(args.output)
@@ -140,7 +286,21 @@ def main():
               "task_type": "classification", "seed": 42, "exclude_features": []}
     train, sample, x, xt, y, cat = load_frames(config)
     order = sorted(y.astype(str).unique())
-    print(f"rows={len(x)} classes={order} cat={cat}", flush=True)
+    print(f"rows={len(x)} classes={order} cat={cat} mode={args.mode}", flush=True)
+    if args.mode == "production":
+        gates = []
+        for seed in args.seeds:
+            per_seed = run_seed_production(seed, args, x, xt, y, cat, order, out)
+            raw = per_seed["results"]["noop"]["audit_macro_f1"]
+            legacy = per_seed["results"]["legacy_multipliers"]["audit_macro_f1"]
+            for method in ("tau", "bias", "f1_bias", "temperature", "bcts"):
+                value = per_seed["results"][method]["audit_macro_f1"]
+                gates.append({"seed": seed, "method": method,
+                              "audit_macro_f1": value,
+                              "delta_vs_raw": round(value - raw, 6),
+                              "delta_vs_legacy": round(value - legacy, 6)})
+        print(json.dumps(gates, indent=2), flush=True)
+        return 0
     runs = []
     for seed in args.seeds:
         runs.append(run_seed(seed, args, x, xt, y, cat, order, out))
@@ -151,9 +311,11 @@ def main():
                "data_sha256_train": sha256(Path(args.data) / "train.csv"),
                "seeds": []}
     for run in runs:
-        summary["seeds"].append({"seed": run["seed"],
-                                 "results": run["results"],
-                                 "manifest": run["manifest"]})
+        per_seed = {"seed": run["seed"], "results": run["results"],
+                    "manifest": run["manifest"]}
+        summary["seeds"].append(per_seed)
+        (out / f"summary_seed{run['seed']}.json").write_text(
+            json.dumps(per_seed, indent=2) + "\n", encoding="utf-8")
     gates = []
     for run in runs:
         raw = run["results"]["noop"]["audit_macro_f1"]
