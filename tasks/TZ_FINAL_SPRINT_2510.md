@@ -3,9 +3,10 @@
 **Версия:** 1.0 (составлено 25.10, ~13:00 МСК)
 **Базовый коммит:** `38f3475` (main = ночь-030 мердж: T30 + night-A/B/C/D, всё opt-in)
 **Владелец:** сессия-интегратор (GLM). Исполнители: агент(ы) + вайбкодеры по матрице §10.
-**Связанные документы:** `HANDOFF_NIGHT.md` (гейты слотов), `HANDOFF_T30.md` (этапы A-D),
-`T30_RESULTS.md` (замеры T30), `ANALYSIS.md` §8-9 (скор-модель), `NIGHT_LOG_{B,C,D}.md`,
-`research/DEEP_RESEARCH_TZ_ROUND3.md` (ТЗ deep research, создаётся этой же сессией).
+**Связанные документы:** `HANDOFF_NIGHT.md` (гейты слотов), `T30_RESULTS.md`
+(замеры T30, живой документ — A3 дописывает туда), `ANALYSIS.md` §8-9
+(скор-модель), `archive/HANDOFF_T30.md` (этапы A-D), `archive/NIGHT_LOG_{B,C,D}.md`
+(ночные вердикты), `research/DEEP_RESEARCH_TZ_ROUND3.md` (ТЗ deep research round 3).
 
 ---
 
