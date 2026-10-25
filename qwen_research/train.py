@@ -97,6 +97,7 @@ def main(argv=None):
     parser.add_argument("--skip-audit", action="store_true")
     parser.add_argument("--adaptive-baseline", action="store_true")
     parser.add_argument("--panel-research-v2", action="store_true", help="Opt-in measured forecast-period panel policy")
+    parser.add_argument("--panel-final-r", action="store_true", help="Opt-in measured LightGBM panel key collision repair")
     parser.add_argument("--postprocess-f1-bias", action="store_true", help="Opt-in classification label policy (temperature + per-class log-delta)")
     parser.add_argument("--curriculum", choices=("on", "off"), default=None,
                         help="T24: serve deterministic curriculum presets first (default on); "
@@ -155,6 +156,7 @@ def main(argv=None):
         config["optimize_macro_f1"] = True
     # The metric and its direction are part of the recorded evaluation contract.
     config["metric"] = metric
+    config["panel_final_r"] = bool(args.panel_final_r and config.get("panel_research_v2") and metric == "RMSE")
     config["direction"] = direction
     # Only families whose library imports in this environment are offered.
     allowed = tuple(name for name in available_algorithms()

@@ -40,10 +40,12 @@ class MergeGuards(unittest.TestCase):
                 with patch("qwen_research.platform_entry.discover_task",return_value=spec), \
                      patch("qwen_research.platform_entry.signal.signal"), \
                      patch("qwen_research.train.main",return_value=0) as train:
-                    run_task(task,480,2,panel_research_v2=True,postprocess_f1_bias=True)
+                    run_task(task,480,2,panel_research_v2=True,postprocess_f1_bias=True,
+                             panel_final_r=True)
                 argv=train.call_args.args[0]
                 self.assertEqual("--postprocess-f1-bias" in argv,expected)
                 self.assertIn("--panel-research-v2",argv)
+                self.assertEqual("--panel-final-r" in argv,kind == "regression" and metric == "RMSE")
 
     def test_benchmark_cannot_mislabel_lightgbm_as_another_family(self):
         from tools.bench_postprocess_tau import predict_raw

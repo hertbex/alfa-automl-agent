@@ -85,16 +85,17 @@ def main():
     summaries = []
     for path in root.rglob('result.json'):
         d = json.loads(path.read_text())
-        if isinstance(d,dict) and 'llm_usage' in d:
-            assert not d['llm_usage'].get('requests',0)
+        if isinstance(d,dict) and 'research' in d and 'llm_usage' in d['research']:
+            assert d['research']['llm_usage']['requests'] == 0
             summaries.append(d)
+    assert len(summaries) == 1, 'Expected one real training summary with API usage accounting'
     configs = [json.loads(p.read_text()) for p in root.rglob('data-config.json')]
     report = dict(zip_sha256=hashlib.sha256(args.zip.read_bytes()).hexdigest(),
                   seconds=time.monotonic()-started,exit_code=result.returncode,
                   rows=len(actual),columns=actual.columns.tolist(),replay=args.replay,
                   metric=spec['metric'],api_credentials_removed=True,
                   rmse=float(np.sqrt(np.mean((truth-actual[target].to_numpy())**2))) if truth is not None else None,
-                  config=[{k:c.get(k) for k in ('validation_strategy','panel_research_v2','forecast_period_column','seed')}
+                  config=[{k:c.get(k) for k in ('validation_strategy','panel_research_v2','panel_final_r','forecast_period_column','seed')}
                           for c in configs],results=summaries)
     (root/'verification.json').write_text(json.dumps(report,indent=2,default=str))
     print(json.dumps({k:v for k,v in report.items() if k!='results'},indent=2))

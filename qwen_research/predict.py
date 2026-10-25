@@ -56,6 +56,9 @@ def _rebuild_block_features(pipeline, test_path, *, add_missing_count, data_dire
         config["forecast_period_column"] = pipeline["forecast_period_column"]
     if pipeline.get("panel_key_policy"):
         config["panel_key_policy"] = pipeline["panel_key_policy"]
+    for key in ("panel_refine_keys", "panel_hierarchical_loo"):
+        if key in pipeline:
+            config[key] = bool(pipeline[key])
     if pipeline.get("oof_folds"):
         config["oof_folds"] = pipeline["oof_folds"]
     statistics = pipeline.get("statistics_indices")

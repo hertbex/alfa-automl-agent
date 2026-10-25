@@ -456,6 +456,9 @@ def resolve_metric_from_text(text) -> Dict[str, str]:
         source = "\n".join(primary)
     else:
         source = re.split(r"(?i)дополнительно|supplementary", section)[0]
+    # A negative lookbehind for one literal space misses repeated spaces,
+    # tabs and hyphens. Mask the unsupported compound before token matching.
+    source = re.sub(r"(?i)\bbalanced[\s_-]+accuracy\b", "unsupported_balanced_metric", source)
     found = []
     for name, pattern in _PATTERNS:
         match = pattern.search(source)

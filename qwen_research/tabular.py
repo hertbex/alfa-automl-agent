@@ -318,6 +318,16 @@ def build_oof_folds(task_type, development_indices, labels, *, groups=None, orde
             "train_folds": train_folds}, ""
 
 
+def panel_model_config(config, algorithm):
+    """Measured family policy; other metrics/tasks/families retain their keys."""
+    result = dict(config)
+    if (config.get('panel_final_r') and config.get('panel_research_v2')
+            and config.get('task_type') == 'regression' and config.get('metric') == 'RMSE'
+            and algorithm == 'lightgbm'):
+        result['panel_refine_keys'] = True
+    return result
+
+
 def _worker(config_path, directory, algorithm, parameters, threads, mode="research",
             fixed_iterations=None, champion_score=None):
     # Child gets no API credential and performs no network or generated-code execution.
@@ -334,7 +344,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
     started = time.monotonic()
     try:
         import numpy as np
-        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        config = panel_model_config(json.loads(Path(config_path).read_text(encoding="utf-8")), algorithm)
         kind = config["task_type"]
         parameters = validated_algorithm_parameters(algorithm, parameters, kind)
         effective_parameters = dict(parameters)
@@ -774,6 +784,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                     "panel_research_v2": bool(config.get("panel_research_v2")),
                     "forecast_period_column": config.get("forecast_period_column"),
                     "panel_key_policy": config.get("panel_key_policy"),
+                    "panel_refine_keys": bool(config.get("panel_refine_keys")),
+                    "panel_hierarchical_loo": bool(config.get("panel_hierarchical_loo")),
                     "oof_folds": config.get("oof_folds"),
                     "statistics_indices": statistics_pool_for_predict})
                 metadata_payload["feature_pipeline"] = "feature-pipeline.json"
@@ -1166,7 +1178,27 @@ class TabularRunner:
             fixed = int(metadata.get("best_iterations") or 0) or None
         else:
             parameters = dict(metadata["audit_parameters"])
-            fixed = None
+            # audit_parameters contains constructor knobs after the worker
+            # popped feature/target transforms. Rebuild the same model recipe
+            # used by the saved full-history forecast, not a raw-feature model.
+            parameters['feature_blocks'] = list(metadata.get('feature_blocks') or [])
+            parameters['add_missing_count'] = bool(metadata.get('add_missing_count'))
+            parameters['log_target'] = bool(metadata.get('log_target'))
+            if metadata.get('residual_prior'):
+                parameters['residual_prior'] = True
+            if metadata.get('panel_two_stage'):
+                parameters['panel_two_stage'] = True
+            if metadata.get('target_winsor'):
+                parameters['target_winsor_q'] = metadata['target_winsor']['quantile']
+            fixed = int(metadata.get('best_iterations') or 0) or None
+            iterations_key = ALGORITHM_FAMILIES[algorithm]['iterations_key']
+            if fixed and iterations_key:
+                # Proposal lower bounds prevent silly searches, but early
+                # stopping may legitimately select fewer trees. Validate a
+                # bounded constructor proposal, then restore the exact trusted
+                # iteration count inside the fixed-iteration worker path.
+                lower, upper, _ = ALGORITHM_FAMILIES[algorithm]['bounds'][iterations_key]
+                parameters[iterations_key] = max(lower, min(upper, fixed))
         result = self._launch("forecast-" + str(publication.get("experiment_id", "member")),
                               algorithm, parameters, timeout_s,
                               mode="forecast_member", fixed_iterations=fixed)

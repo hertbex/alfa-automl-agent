@@ -43,7 +43,7 @@ def choose_keys(frame, time_column, *, refine=False):
     score = _panel_signature_score(key_for(frame, chosen, time_column), frame[time_column])
     if refine and chosen:
         # Target-free collision repair: only accept an additional numeric
-        # identity component if it preserves multi-period coverage AND removes
+        # identity component if it retains >=98% multi-period coverage AND removes
         # at least half the within-period collisions. Weather-like columns
         # split the panel by period and fail the coverage requirement.
         def collisions(key):
@@ -59,7 +59,7 @@ def choose_keys(frame, time_column, *, refine=False):
                     continue
                 candidate = key_for(frame, chosen + [column], time_column)
                 coverage = _panel_signature_score(candidate, frame[time_column])
-                if coverage + 1e-12 < score:
+                if coverage + 1e-12 < .98 * score:
                     continue
                 collision_count = collisions(candidate)
                 if collision_count <= .5 * current and (best is None or collision_count < best[0]):
