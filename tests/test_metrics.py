@@ -26,6 +26,12 @@ class BuiltinMetricTests(unittest.TestCase):
         self.assertAlmostEqual(compute_metric("Weighted F1", BINARY_LABELS, prediction,
                                               classes=["a", "b"]), (2 * 0.8 + 2 * (2 / 3)) / 4)
 
+    def test_accuracy_matches_closed_form(self):
+        self.assertAlmostEqual(compute_metric("Accuracy", BINARY_LABELS,
+                                              ["a", "b", "a", "a"], classes=["a", "b"]), 0.75)
+        self.assertAlmostEqual(compute_metric("Accuracy", BINARY_LABELS, BINARY_LABELS,
+                                              classes=["a", "b"]), 1.0)
+
     def test_roc_auc_binary_uses_positive_class_probability(self):
         self.assertAlmostEqual(compute_metric("ROC-AUC", BINARY_LABELS, BINARY_PROBS,
                                               classes=["a", "b"]), 1.0)
@@ -80,17 +86,20 @@ class DirectionTests(unittest.TestCase):
     def test_every_builtin_direction_matches_the_specification(self):
         expected = {"RMSE": "minimize", "MAE": "minimize", "R2": "maximize",
                     "Macro F1": "maximize", "Weighted F1": "maximize",
+                    "Accuracy": "maximize",
                     "ROC-AUC": "maximize", "LogLoss": "minimize"}
         self.assertEqual(set(METRICS), set(expected))
         for name, direction in expected.items():
             self.assertEqual(METRICS[name].direction, direction, name)
             self.assertEqual(METRICS[name].task_type,
-                             "classification" if name in ("Macro F1", "Weighted F1",
+                             "classification" if name in ("Macro F1", "Weighted F1", "Accuracy",
                                                           "ROC-AUC", "LogLoss") else "regression",
                              name)
         self.assertTrue(METRICS["ROC-AUC"].requires_probabilities)
         self.assertTrue(METRICS["LogLoss"].requires_probabilities)
         self.assertFalse(METRICS["Macro F1"].requires_probabilities)
+        self.assertFalse(METRICS["Weighted F1"].requires_probabilities)
+        self.assertFalse(METRICS["Accuracy"].requires_probabilities)
 
     def test_improved_honors_direction_and_first_result(self):
         self.assertTrue(improved(1.0, None, "RMSE"))
@@ -121,6 +130,7 @@ class SubmissionFormatTests(unittest.TestCase):
         self.assertEqual(output_format("RMSE", 0)["kind"], "number")
         self.assertEqual(output_format("Macro F1", 3)["kind"], "label")
         self.assertEqual(output_format("Weighted F1", 2)["kind"], "label")
+        self.assertEqual(output_format("Accuracy", 2)["kind"], "label")
         self.assertEqual(output_format("ROC-AUC", 2)["kind"], "probability")
         self.assertEqual(output_format("LogLoss", 2)["kind"], "probability")
         # Multiclass probability metrics still require probabilities: the
@@ -132,6 +142,9 @@ class SubmissionFormatTests(unittest.TestCase):
         values = final_prediction_values("RMSE", (), regression_values=[1, 2])
         self.assertEqual(values.tolist(), [1.0, 2.0])
         labels = final_prediction_values("Macro F1", ["a", "b"],
+                                         probabilities=[[.4, .6], [.9, .1]])
+        self.assertEqual(labels.tolist(), ["b", "a"])
+        labels = final_prediction_values("Accuracy", ["a", "b"],
                                          probabilities=[[.4, .6], [.9, .1]])
         self.assertEqual(labels.tolist(), ["b", "a"])
         positive = final_prediction_values("ROC-AUC", ["a", "b"],
@@ -218,6 +231,8 @@ class ResolveTests(unittest.TestCase):
                                    ("R²", "R2", "regression"),
                                    ("Macro F1", "Macro F1", "classification"),
                                    ("Weighted F1", "Weighted F1", "classification"),
+                                   ("Accuracy", "Accuracy", "classification"),
+                                   ("accuracy", "Accuracy", "classification"),
                                    ("ROC AUC", "ROC-AUC", "classification"),
                                    ("log loss", "LogLoss", "classification"),
                                    ("cross entropy", "LogLoss", "classification"),
@@ -230,11 +245,13 @@ class ResolveTests(unittest.TestCase):
     def test_first_mention_is_primary_over_supplementary(self):
         resolved = resolve_metric_from_text("Macro F1; supplementary Accuracy and Weighted F1\n")
         self.assertEqual(resolved["metric"], "Macro F1")
+        resolved = resolve_metric_from_text("Accuracy; supplementary Macro F1 and Weighted F1\n")
+        self.assertEqual(resolved["metric"], "Accuracy")
         resolved = resolve_metric_from_text("Evaluate with MAE after considering RMSE\n")
         self.assertEqual(resolved["metric"], "MAE")
 
     def test_missing_or_empty_metric_fails_without_substitution(self):
-        for text in ("Only accuracy is mentioned\n", "", None):
+        for text in ("Only cohen kappa is mentioned\n", "balanced accuracy\n", "", None):
             with self.subTest(text=text):
                 with self.assertRaises(MetricError):
                     resolve_metric_from_text(text)
