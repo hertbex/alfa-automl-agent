@@ -308,7 +308,12 @@ def main(argv=None):
     if not config.get("panel_research_v2") and not legacy_forecast_publication \
             and summary.best_result is not None and args.seconds - (time.monotonic() - started) > 30:
         try:
-            blend_pool = list(publications)
+            # The reserved baseline (e000) is a cheap reference point, not a
+            # candidate: on the classification replay its OOF diversity let it
+            # into the published blend and cost measured quality (champion
+            # refit 0.668876 vs published blend with the baseline 0.668419).
+            blend_pool = [publication for publication in publications
+                          if publication.get("algorithm") != "baseline"]
             for oof_candidate in _collect_oof_candidates(run / "experiments", publications):
                 blend_pool.append(oof_candidate)
             blend = blend_published_experiments(task, publisher, blend_pool, y=y,
