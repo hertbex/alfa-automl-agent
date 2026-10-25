@@ -104,6 +104,25 @@ class PlatformContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(DataError):discover_task(self.fixture(Path(d),'cohen kappa only'))
 
+    def test_rare_class_fails_loudly_before_baseline_and_fallback(self):
+        # P6 reproduction: a class with 1-2 rows stops prepare_data before any
+        # baseline training or fallback publication can happen. Documented
+        # known limitation; no classes are ever dropped silently.
+        import pandas as pd
+        from qwen_research.tabular import prepare_data
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            rows=[{'sample_id':f'r{i:03d}','feature':float(i%17),'unusual_target':
+                   'rare' if i<2 else f'common{i%3}'} for i in range(90)]
+            pd.DataFrame(rows).to_csv(root/'train.csv',index=False)
+            pd.DataFrame([{'sample_id':'t0','feature':1.0}]).to_csv(root/'test.csv',index=False)
+            pd.DataFrame([{'sample_id':'t0','unusual_target':'common0'}]).to_csv(
+                root/'sample_submission.csv',index=False)
+            with self.assertRaises(DataError) as caught:
+                prepare_data(str(root),'unusual_target','classification',root/'config.json')
+            self.assertIn('Rare class',str(caught.exception))
+            self.assertFalse((root/'config.json').exists())
+
     def test_escape_path_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             task=self.fixture(Path(d),extra='`../train.csv`')

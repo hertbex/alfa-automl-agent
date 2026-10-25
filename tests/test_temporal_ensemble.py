@@ -56,6 +56,23 @@ class FakePublisher:
         return SimpleNamespace(experiment_id=experiment.experiment_id)
 
 
+class WritingPublisher(FakePublisher):
+    """Mirrors the real publisher: every accepted publication rewrites
+    submission.csv; `fail=True` simulates a publication-time error."""
+
+    def __init__(self, root, sample_path, output_path):
+        super().__init__(root, sample_path)
+        self.output_path = Path(output_path)
+        self.fail = False
+
+    def __call__(self, experiment, result):
+        if self.fail:
+            raise OSError("simulated publication failure")
+        import shutil
+        shutil.copyfile(result.artifacts["submission"], self.output_path)
+        return super().__call__(experiment, result)
+
+
 def write_publication(root, experiment_id, values, target="target", score=1.0):
     import pandas as pd
     directory = root / experiment_id
@@ -240,6 +257,82 @@ class DirectionGuardTests(unittest.TestCase):
             info = blend_forecast_champions(task, config, runner, publisher,
                                             publications, y=y, timeout_s=200.0)
             self.assertEqual(info["status"], "ensemble_published", info)
+
+
+class ChampionPolicyTests(unittest.TestCase):
+    """P4: the audit period only gates the ensemble. When the blend does not
+    beat the best audit member, the previously published development champion
+    stays on disk byte-identical — audit never reselects the single model
+    (documented rule; changing it is a quality-policy decision requiring a
+    temporal ablation)."""
+
+    def setUp(self):
+        import numpy as np
+        import pandas as pd
+        self.np = np
+        self.pd = pd
+
+    def build(self, tmp, member_predictions, member_scores, champion_values):
+        root = Path(tmp)
+        root.mkdir(parents=True, exist_ok=True)
+        sample_path = root / "sample.csv"
+        self.pd.DataFrame({"row_id": [f"r{i}" for i in range(6)],
+                           "target": [0.0] * 6}).to_csv(sample_path, index=False)
+        task = SimpleNamespace(task_type="regression", metric="RMSE", target="target",
+                               validation_id="v-test")
+        config = {"audit_indices": [2, 3, 4, 5]}
+        y = self.pd.Series([9.0, 11.0, 10.0, 12.0, 14.0, 16.0], index=range(6))
+        publications = [write_publication(root, name, champion_values.get(name, [1.0] * 6))
+                        for name in member_predictions]
+        runner = FakeRunner(member_predictions, member_scores)
+        runner.rows = self.np.asarray(config["audit_indices"])
+        publisher = WritingPublisher(root / "artifacts", sample_path, root / "submission.csv")
+        return task, config, runner, publisher, publications, y, root
+
+    def test_single_model_kept_preserves_the_published_dev_champion(self):
+        # Development ranked A first (A was published as the champion). On the
+        # audit period B is better (RMSE 1 vs 2) and the inverse-error blend
+        # (weights 1/3, 2/3 -> truth+4/3) is worse than B. The published CSV
+        # must remain A's development forecast, byte-identical.
+        truth = self.np.asarray([10.0, 12.0, 14.0, 16.0])
+        champion_values = {"A": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "B": [0.0] * 6}
+        with tempfile.TemporaryDirectory() as tmp:
+            task, config, runner, publisher, publications, y, root = self.build(
+                tmp, {"A": truth + 2.0, "B": truth + 1.0}, {"A": 2.0, "B": 1.0},
+                champion_values)
+            # Simulate the earlier development-stage publication of champion A.
+            self.pd.DataFrame({"row_id": [f"r{i}" for i in range(6)],
+                               "target": champion_values["A"]}).to_csv(
+                root / "submission.csv", index=False)
+            before = (root / "submission.csv").read_bytes()
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=200.0)
+            self.assertEqual(info["status"], "single_model_kept", info)
+            self.assertEqual(publisher.published, [])
+            self.assertEqual((root / "submission.csv").read_bytes(), before)
+            published = self.pd.read_csv(root / "submission.csv")["target"].to_numpy()
+            self.np.testing.assert_allclose(published, champion_values["A"])
+
+    def test_publication_failure_keeps_previous_valid_submission(self):
+        # Timeout/publication error during the blend stage must leave the
+        # previous valid submission.csv untouched (the improving fixture
+        # reaches publication, which then raises).
+        truth = self.np.asarray([10.0, 12.0, 14.0, 16.0])
+        predictions = {"m1": truth + [2.0, -2.0, 2.0, -2.0],
+                       "m2": truth + [-2.0, 2.0, -2.0, 2.0]}
+        with tempfile.TemporaryDirectory() as tmp:
+            task, config, runner, publisher, publications, y, root = self.build(
+                tmp, predictions, {"m1": 2.0, "m2": 2.0},
+                {"m1": [1.0] * 6, "m2": [0.0] * 6})
+            self.pd.DataFrame({"row_id": [f"r{i}" for i in range(6)],
+                               "target": [0.5] * 6}).to_csv(root / "submission.csv",
+                                                            index=False)
+            before = (root / "submission.csv").read_bytes()
+            publisher.fail = True
+            info = blend_forecast_champions(task, config, runner, publisher,
+                                            publications, y=y, timeout_s=200.0)
+            self.assertEqual(info["status"], "failed")
+            self.assertEqual((root / "submission.csv").read_bytes(), before)
 
 
 class WorkerMemberTests(unittest.TestCase):
