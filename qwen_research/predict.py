@@ -142,6 +142,14 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
         if metadata["add_missing_count"]:
             x[generated] = x.isna().sum(axis=1)
         x = x[columns]
+    residual_info = metadata.get("residual_prior")
+    residual_column = None
+    if residual_info:
+        if pipeline is None:
+            raise DataError("Residual-prior models require the persisted feature pipeline")
+        residual_column = residual_info.get("prior_column")
+        if not residual_column or residual_column not in x:
+            raise DataError("Residual-prior feature pipeline did not reproduce the prior column")
     algorithm = metadata.get("algorithm", "catboost")
     metric = metadata.get("metric")
     probabilities = None
@@ -171,6 +179,8 @@ def predict_saved(model_directory, test_path, sample_path, output_path, *, threa
             predictions = bundle.predict(x).reshape(-1)
             classes = bundle.classes
         source = "saved_real_model_" + algorithm
+    if residual_column is not None:
+        predictions = predictions + x[residual_column].to_numpy()
     if metadata.get("log_target"):
         if task_type != "regression":
             raise DataError("log_target is only valid for regression")

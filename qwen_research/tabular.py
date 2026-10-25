@@ -396,6 +396,23 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             labels = pd.Series(y).clip(upper=cap)
             winsor_info = {"quantile": target_winsor_q, "cap": round(cap, 6),
                            "clipped_rows": int((y > cap).sum())}
+        # Stage D residual boosting (brief 3.7): train on (target - panel
+        # prior) and add the prior back at predict time. The prior column is
+        # the panel block's fold-excluded Empirical-Bayes entity mean.
+        prior_column = x.attrs.get("panel_prior_column") if feature_blocks else None
+        residual_mode = (kind == "regression"
+                         and bool(parameters.get("residual_prior"))
+                         and prior_column is not None and prior_column in x.columns)
+        parameters.pop("residual_prior", None)
+        if residual_mode and panel_two_stage:
+            raise DataError("residual_prior cannot be combined with panel_two_stage")
+        if residual_mode and log_target:
+            raise DataError("residual_prior cannot be combined with log_target")
+        fit_labels = labels
+        residual_info = None
+        if residual_mode:
+            fit_labels = labels - x[prior_column]
+            residual_info = {"prior_column": prior_column}
         classes = sorted(y.unique()) if kind == "classification" else None
         metric_name = config_metric(config)
         needs_probabilities = (kind == "classification"
@@ -464,13 +481,13 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 if optimize_macro_f1:
                     parameters["eval_metric"] = "TotalF1:average=Macro;use_weights=false"
             model = constructor(**parameters)
-            kwargs = {} if mode in ("audit", "forecast_member") else {"eval_set": (x.iloc[valid], labels.iloc[valid]),
+            kwargs = {} if mode in ("audit", "forecast_member") else {"eval_set": (x.iloc[valid], fit_labels.iloc[valid]),
                         "early_stopping_rounds": 80, "use_best_model": True}
             if sample_weights is not None:
                 kwargs["sample_weight"] = sample_weights
             atomic_json(directory / "progress.json", {"stage": "fitting_audit" if mode == "audit" else "fitting_validation",
                                                       "elapsed_s": time.monotonic() - started})
-            model.fit(x.iloc[fit], labels.iloc[fit], cat_features=cat, **kwargs)
+            model.fit(x.iloc[fit], fit_labels.iloc[fit], cat_features=cat, **kwargs)
             if kind == "classification":
                 raw_matrix = np.asarray(model.predict_proba(x.iloc[valid]), dtype="float64")
                 probabilities = align_probability_matrix(
@@ -480,6 +497,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 prediction = model.predict(x.iloc[valid]).reshape(-1).astype("float64")
                 if f0 is not None:
                     prediction = prediction + f0[np.asarray(valid, dtype=int)]
+                if residual_mode:
+                    prediction = prediction + x.iloc[valid][prior_column].to_numpy()
                 probabilities = None
             best_iterations = int(model.tree_count_)
             source = "real_catboost_training"
@@ -487,9 +506,9 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             atomic_json(directory / "progress.json", {"stage": "fitting_audit" if mode == "audit" else "fitting_validation",
                                                       "elapsed_s": time.monotonic() - started})
             prep, model, best_iterations = prepare_and_fit(
-                algorithm, kind, parameters, x.iloc[fit], labels.iloc[fit],
+                algorithm, kind, parameters, x.iloc[fit], fit_labels.iloc[fit],
                 None if mode in ("audit", "forecast_member") else x.iloc[valid],
-                None if mode in ("audit", "forecast_member") else labels.iloc[valid],
+                None if mode in ("audit", "forecast_member") else fit_labels.iloc[valid],
                 x, xt, cat, threads=threads, seed=config["seed"],
                 optimize_macro_f1=optimize_macro_f1, sample_weight=sample_weights)
             valid_matrix = prep.transform(x.iloc[valid])
@@ -501,6 +520,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 prediction = predict_family(algorithm, kind, model, valid_matrix).reshape(-1)
                 if f0 is not None:
                     prediction = prediction + f0[np.asarray(valid, dtype=int)]
+                if residual_mode:
+                    prediction = prediction + x.iloc[valid][prior_column].to_numpy()
                 probabilities = None
             source = "real_" + algorithm + "_training"
         if kind == "regression" and log_target:
@@ -536,7 +557,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                        "calibration": calibration_info,
                        "target_winsor": winsor_info,
                         "two_stage": two_stage_info,
-                        "two_stage_classification": two_stage_classification_info}
+                        "two_stage_classification": two_stage_classification_info,
+                        "residual_prior": residual_info}
         if kind == "classification":
             from sklearn.metrics import accuracy_score
             diagnostics.update(accuracy=float(accuracy_score(y.iloc[valid], prediction)),
@@ -578,6 +600,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
             if class_weight_power > 0.0 and kind == "classification":
                 from .algorithms import power_class_weights
                 full_weights = power_class_weights(labels, class_weight_power)
+            fit_labels_full = (labels - x[prior_column]) if residual_mode else labels
             if two_stage_classifier is not None:
                 refit_parameters = dict(parameters)
                 refit_parameters["classification_two_stage"] = True
@@ -587,7 +610,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 refit_parameters = dict(parameters)
                 final_model = constructor(**parameters)
                 fit_kwargs = {"sample_weight": full_weights} if full_weights is not None else {}
-                final_model.fit(x, labels, cat_features=cat, **fit_kwargs)
+                final_model.fit(x, fit_labels_full, cat_features=cat, **fit_kwargs)
                 if kind == "classification":
                     raw_matrix = np.asarray(final_model.predict_proba(xt), dtype="float64")
                     test_probabilities = align_probability_matrix(
@@ -596,13 +619,15 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                     test_prediction = final_model.predict(xt).reshape(-1).astype("float64")
                     if f0_test is not None:
                         test_prediction = test_prediction + f0_test
+                    if residual_mode:
+                        test_prediction = test_prediction + xt[prior_column].to_numpy()
             else:
                 refit_parameters = dict(parameters)
                 iterations_key = ALGORITHM_FAMILIES[algorithm]["iterations_key"]
                 if best_iterations and iterations_key:
                     refit_parameters[iterations_key] = best_iterations
                 prep_full, final_model, _ = prepare_and_fit(
-                    algorithm, kind, refit_parameters, x, labels, None, None, x, xt, cat,
+                    algorithm, kind, refit_parameters, x, fit_labels_full, None, None, x, xt, cat,
                     threads=threads, seed=config["seed"],
                     optimize_macro_f1=optimize_macro_f1, sample_weight=full_weights)
                 full_matrix = prep_full.transform(xt)
@@ -614,6 +639,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                     test_prediction = predict_family(algorithm, kind, final_model, full_matrix).reshape(-1)
                     if f0_test is not None:
                         test_prediction = test_prediction + f0_test
+                    if residual_mode:
+                        test_prediction = test_prediction + xt[prior_column].to_numpy()
             if panel_two_stage and refit_parameters is not None:
                 refit_parameters["panel_two_stage"] = True
             if kind == "regression" and log_target:
@@ -684,6 +711,7 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                 "classification_two_stage": classification_two_stage or None,
                 "two_stage": two_stage_info,
                 "two_stage_classification": two_stage_classification_info,
+                "residual_prior": residual_info,
                 "classes": classes if kind == "classification" else None,
                 "data_fingerprint": config.get("data_fingerprint") or data_fingerprint(config["data_directory"])}
             if feature_blocks:
@@ -751,7 +779,8 @@ def _worker(config_path, directory, algorithm, parameters, threads, mode="resear
                                 class_weight_power=class_weight_power,
                                 raw_features=(raw_feature_x, raw_feature_xt), feature_blocks=feature_blocks,
                                 two_stage_regression=f0 is not None,
-                                two_stage_classification=two_stage_classifier is not None)
+                                two_stage_classification=two_stage_classifier is not None,
+                                residual_prior=residual_mode)
             atomic_json(directory / "worker-result.json", {"status": "succeeded", "score": score,
                 "duration_s": time.monotonic() - started, "diagnostics": diagnostics,
                 "artifacts": artifacts, "evaluation": "development_validation"})
@@ -766,7 +795,8 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
                         needs_probabilities, optimize_macro_f1, x, xt, y, labels, cat,
                         threads, log_target, fold_parameters, artifacts, diagnostics,
                         class_weight_power=0.0, raw_features=None, feature_blocks=(),
-                        two_stage_regression=False, two_stage_classification=False):
+                        two_stage_regression=False, two_stage_classification=False,
+                        residual_prior=False):
     """Train the fixed OOF folds once for a champion experiment; never fatal.
 
     Each fold model sees only its own training rows, and its out-of-fold
@@ -818,6 +848,12 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
                 from .algorithms import power_class_weights
                 fold_weights = power_class_weights(labels.iloc[fit_rows], class_weight_power)
             fold_labels = labels
+            fold_prior_column = fold_x.attrs.get("panel_prior_column")
+            fold_residual = (residual_prior and kind == "regression"
+                             and fold_prior_column in fold_x
+                             and fold_prior_column in fold_xt)
+            if fold_residual:
+                fold_labels = labels - fold_x[fold_prior_column]
             fold_f0_train = fold_f0_test = None
             if two_stage_regression and kind == "regression":
                 from .two_stage import fold_init_scores
@@ -876,6 +912,9 @@ def _save_oof_artifacts(directory, config, algorithm, kind, metric_name, classes
             if kind == "regression" and fold_f0_train is not None:
                 matrix = matrix + fold_f0_train[eval_rows]
                 test_matrix = test_matrix + fold_f0_test
+            if fold_residual:
+                matrix = matrix + fold_x.iloc[eval_rows][fold_prior_column].to_numpy()
+                test_matrix = test_matrix + fold_xt[fold_prior_column].to_numpy()
             if kind == "regression" and log_target:
                 matrix = np.expm1(matrix)
                 test_matrix = np.expm1(test_matrix)

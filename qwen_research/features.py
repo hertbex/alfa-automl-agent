@@ -598,6 +598,11 @@ def build_feature_frame(train: pd.DataFrame, test: pd.DataFrame, y: pd.Series,
                                              "entity__trend", "entity__min_target",
                                              "entity__max_target", "entity__median_target"]
             info["panel_activated"] = True
+        if info["panel_activated"] and "entity__oof_target_mean" in x.columns:
+            # Stage D contract: the trainer reads this marker to subtract the
+            # fold-excluded prior from the target for residual boosting.
+            x.attrs["panel_prior_column"] = "entity__oof_target_mean"
+            xt.attrs["panel_prior_column"] = "entity__oof_target_mean"
 
     group_columns: List[str] = []
     if "group_numeric_stats" in blocks:
