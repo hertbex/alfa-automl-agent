@@ -23,6 +23,8 @@ def main():
     p.add_argument('--replay', action='store_true')
     p.add_argument('--seconds', type=int, default=900)
     p.add_argument('--experiments', type=int, default=6)
+    p.add_argument('--holdout-period', type=int, default=None,
+                   help='replay holdout period value; default = last train period')
     args = p.parse_args()
     import numpy as np
     import pandas as pd
@@ -39,7 +41,8 @@ def main():
     if args.replay:
         train = pd.read_csv(spec['files']['train.csv'])
         tcol = detect_time_column(train.drop(columns=[target]))
-        period = train[tcol].max()
+        period = (args.holdout_period if args.holdout_period is not None
+                  else train[tcol].max())
         holdout = train.loc[train[tcol]==period].copy()
         train.loc[train[tcol]<period].to_csv(root/'train.csv',index=False)
         holdout.drop(columns=[target]).to_csv(root/'test.csv',index=False)
