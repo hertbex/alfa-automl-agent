@@ -173,6 +173,23 @@ class QwenClient:
         self.cost_reports = 0
         self.redactor = Redactor([config.api_key])
 
+    def _absorb_usage(self, value: Dict[str, Any]) -> None:
+        """Count reported usage even when the answer is subsequently rejected."""
+        usage = value.get("usage")
+        if isinstance(usage, dict):
+            self.usage_responses += 1
+            for key, attribute in (("prompt_tokens", "prompt_tokens"),
+                                   ("completion_tokens", "completion_tokens")):
+                count = usage.get(key, 0)
+                if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                    setattr(self, attribute, getattr(self, attribute) + count)
+            cost = usage.get("cost")
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                import math
+                if math.isfinite(cost) and cost >= 0:
+                    self.reported_cost += cost
+                    self.cost_reports += 1
+
     def complete(self, messages: Sequence[Mapping[str, str]], *, deadline: float) -> str:
         if sum(len(m["content"]) for m in messages) > self.config.max_prompt_chars:
             raise LLMBudgetExceeded("Prompt character budget exceeded")
@@ -180,6 +197,7 @@ class QwenClient:
                    "max_tokens": self.config.max_output_tokens,
                    "temperature": self.config.temperature, "top_p": self.config.top_p}
         url = self.config.base_url.rstrip("/") + "/chat/completions"
+        length_escalated = False
         for attempt in range(self.config.max_attempts):
             remaining = deadline - self.clock()
             if remaining <= 0 or self.requests_used >= self.config.max_requests:
@@ -197,27 +215,30 @@ class QwenClient:
                     raise LLMBudgetExceeded("No budget left for retry") from None
                 self.sleep(delay)
                 continue
-            # Count reported usage even when the answer is subsequently rejected.
-            usage = value.get("usage")
-            if isinstance(usage, dict):
-                self.usage_responses += 1
-                for key, attribute in (("prompt_tokens", "prompt_tokens"),
-                                       ("completion_tokens", "completion_tokens")):
-                    count = usage.get(key, 0)
-                    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
-                        setattr(self, attribute, getattr(self, attribute) + count)
-                cost = usage.get("cost")
-                if isinstance(cost, (int, float)) and not isinstance(cost, bool):
-                    import math
-                    if math.isfinite(cost) and cost >= 0:
-                        self.reported_cost += cost
-                        self.cost_reports += 1
+            self._absorb_usage(value)
             if self.clock() >= deadline:
                 raise LLMBudgetExceeded("Qwen answer arrived after research deadline")
             try:
                 choice = value["choices"][0]
                 if choice.get("finish_reason") == "length":
-                    raise LLMError("Qwen answer was truncated")
+                    # A truncated answer used to end the whole research loop
+                    # with a fatal error. One bounded escalation (doubled
+                    # max_tokens, at most 16384) keeps the search alive on
+                    # long-reasoning responses; a second truncation stays fatal.
+                    if (not length_escalated and payload["max_tokens"] < 16384
+                            and self.requests_used < self.config.max_requests
+                            and deadline - self.clock() > 0):
+                        length_escalated = True
+                        payload = dict(payload, max_tokens=min(16384, payload["max_tokens"] * 2))
+                        self.requests_used += 1
+                        value = self.transport(
+                            url, {"Content-Type": "application/json",
+                                  "Authorization": "Bearer " + self.config.api_key},
+                            payload, min(self.config.timeout_s, deadline - self.clock()))
+                        self._absorb_usage(value)
+                        choice = value["choices"][0]
+                    if choice.get("finish_reason") == "length":
+                        raise LLMError("Qwen answer was truncated")
                 content = choice["message"]["content"]
                 if isinstance(content, list):
                     content = "".join(part.get("text", "") for part in content
