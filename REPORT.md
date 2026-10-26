@@ -2418,9 +2418,11 @@ refit чемпиона 0.67370 (новый пресет e004 lgbm 2000/95/0.04 �
   (reason=llm_unavailable) → клиент-фикс (см. выше).
 - LIVE-Qwen replay итогового ZIP (03b18c7e…): exit 0, RMSE 40.1147,
   **reason=experiment_limit** (поиск пережил усечение, 7 запросов, 7.58),
-  публикации идентичны. Офлайн-сертификаты итогового ZIP (replay обеих
-  задач бит-в-бит, pytest, Docker) — см. строку ниже по завершении
-  рекертификации.
+  публикации идентичны.
+- Рекертификация итогового ZIP (05:4x): regression replay **40.11469647960661**
+  (третий бит-в-бит), classification replay s42 **0.6671310083835396**,
+  полный pytest **349 passed / 2 skipped / 106 subtests / 0 failed** (8:59),
+  Docker python:3.12-slim regression exit 0 (dev 36.7893, CSV валиден).
 
 ### Ожидание по платформе (честное)
 - По сценарию ANALYSIS §8 (1 RMSE ≈ 113 raw): локально измеренное −3.15 RMSE ≈

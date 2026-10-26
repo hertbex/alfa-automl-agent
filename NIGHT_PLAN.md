@@ -137,3 +137,13 @@
 Сертификация: regression replay 40.1147 (бит-в-бит дважды + live),
 classification replay 0.66713 (бит-в-бит), pytest 345/2/106/0 failed,
 Docker python:3.12-slim обе задачи exit 0, live-Qwen цикл подтверждён.
+
+## РЕКЕРТИФИКАЦИЯ 05:1x-05:4x (итоговый ZIP 03b18c7e…9b24, с клиент-фиксом)
+- regression replay: 40.11469647960661 (третий бит-в-бит);
+- classification replay s42: 0.6671310083835396 (бит-в-бит);
+- полный pytest: 349 passed / 2 skipped / 106 subtests / 0 failed;
+- Docker python:3.12-slim regression: exit 0, dev 36.7893, CSV валиден;
+- LIVE-Qwen (зафиксировано раньше в этом файле): reason=experiment_limit
+  (усечение пережито), публикация 40.1147.
+НОЧЬ ЗАВЕРШЕНА: dist/alfa-automl-v17.zip готов к отправке, все сертификаты
+зелёные, ветка feat/night-final-push запушена (15 коммитов).
