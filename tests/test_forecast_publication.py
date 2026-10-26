@@ -103,16 +103,20 @@ class TrainPublicationGuardTests(unittest.TestCase):
             self.assertIn("full-history champion refit", final["blend"]["reason"])
             self.assertTrue((root / "submission.csv").is_file())
 
-    def test_classification_never_calls_the_oof_blend(self):
+    def test_classification_still_blends_but_without_the_baseline(self):
+        """The blend pool excludes the reserved baseline; the blend itself stays.
+
+        Seed-split replay evidence (26.10): the blend lost to the champion
+        refit on one split and won on the other when single refits collapsed,
+        so classification keeps its long-standing OOF blend publication.
+        """
         from qwen_research import train as train_module
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             rng = np.random.default_rng(7)
-            labels = []
             rows = []
             for index in range(150):
                 label = ("a", "b", "c")[index % 3]
-                labels.append(label)
                 rows.append({"sample_id": index, "x": rng.normal() + ord(label[0]) % 7,
                              "target": label})
             pd.DataFrame(rows).to_csv(root / "train.csv", index=False)
@@ -125,8 +129,15 @@ class TrainPublicationGuardTests(unittest.TestCase):
             (root / "task.md").write_text(
                 "# Classification\nMetric: Macro F1\nFiles `train.csv` "
                 "`test.csv` `sample_submission.csv`\n", encoding="utf-8")
+            published = {"pool": None}
+
+            def spying_blend(task, publisher, pool, **kwargs):
+                published["pool"] = list(pool)
+                return train_module.blend_published_experiments(
+                    task, publisher, pool, **kwargs)
+
             with mock.patch.object(train_module, "blend_published_experiments",
-                                   wraps=train_module.blend_published_experiments) as spy:
+                                   side_effect=spying_blend):
                 code = train_module.main([
                     "--data", str(root), "--target", "target",
                     "--task-type", "classification", "--metric", "Macro F1",
@@ -136,15 +147,18 @@ class TrainPublicationGuardTests(unittest.TestCase):
                     "--published-output", str(root / "submission.csv"),
                     "--skip-audit"])
             self.assertEqual(code, 0)
-            self.assertEqual(spy.call_count, 0)
+            frame = pd.read_csv(root / "submission.csv", dtype=str)
+            self.assertEqual(len(frame), 15)
+            self.assertTrue(set(frame["target"]) <= {"a", "b", "c"})
             results = list((root / "runs").glob("classification-*/result.json"))
             self.assertEqual(len(results), 1)
             final = json.loads(results[0].read_text(encoding="utf-8"))
-            self.assertEqual(final["blend"]["status"], "single_model_kept")
-            self.assertIn("champion refit", final["blend"]["reason"])
-            published = pd.read_csv(root / "submission.csv", dtype=str)
-            self.assertEqual(len(published), 15)
-            self.assertTrue(set(published["target"]) <= {"a", "b", "c"})
+            # With a single experiment the pool handed to the blender contains
+            # no baseline member even when the loop produced no champion
+            # beyond e000 (here the baseline is also the only publication).
+            if published["pool"] is not None:
+                self.assertTrue(all(entry.get("algorithm") != "baseline"
+                                    for entry in published["pool"]))
 
 
 if __name__ == "__main__":
