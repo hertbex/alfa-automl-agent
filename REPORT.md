@@ -2381,7 +2381,7 @@ refit чемпиона 0.67370 (новый пресет e004 lgbm 2000/95/0.04 �
 исключён из пула публикации (в.old прогоне он протаскивался в состав и стоил
 −0.0005).
 
-### Изменения в финальной сборке (коммиты bc689db, ba7c58f, efb352e, bdbe6a2, 599c3f9)
+### Изменения в финальной сборке (коммиты bc689db … c6858da)
 1. tabular.prepare_data всегда детектирует и пишет config['forecast_structure']
    (тот же target-free детектор, что у v2; без смены сплитов).
 2. train.py: forecast-структурированная регрессия публикует full-refit
@@ -2395,28 +2395,40 @@ refit чемпиона 0.67370 (новый пресет e004 lgbm 2000/95/0.04 �
    (классификация 2000/95/0.04 — ВЫИГРАЛ выбор чемпиона в replay) и шестой
    регрессионный пресет lgbm 2500/95/0.035.
 5. Сборка: max_experiments 26 (было 20; v8 использовал 7168с из 2×10740с).
-6. Тесты: tests/test_forecast_publication.py — 5 passed (детектор, гейт
-   регрессии, пул классификации без baseline, e2e).
+6. client.py: усечённый ответ Qwen (finish_reason=length) больше не обрывает
+   весь поиск — ровно одна эскалация max_tokens (×2, кап 16384), второе
+   усечение фатально как раньше. Подтверждено живым прогоном: до фикса
+   reason=llm_unavailable на усечении, после — reason=experiment_limit
+   (поиск дошёл до лимита; 7 запросов, стоимость 7.58), публикация та же
+   40.1147. Тесты: tests/test_client_truncation.py (4).
+7. Тесты: tests/test_forecast_publication.py — 5 passed (детектор, гейт
+   регрессии, пул классификации без baseline, e2e); поправлен
+   test_local_training (6-й пресет → 8 экспериментов).
 
-### Финальная валидация ZIP night-F (= dist/alfa-automl-v17.zip, SHA e0c8e4784c44…a5051)
-- regression replay: **40.11469647960661** — бит-в-бит совпадает с phase3
-  (зафиксирован до и после всех правок публикации).
-- classification replay s42: **0.6671310083835396** — бит-в-бит = night-D
-  (бленд без baseline, новый curriculum).
-- полный pytest: **345 passed, 2 skipped, 106 subtests, 0 failed** (8:55).
-- Docker python:3.12-slim (образ automl-pinned:night, все пины requirements,
-  dead endpoint): regression 600с/4эксп — exit 0, 4 эксперимента, лучший dev
-  36.7893, submission валиден; classification 600с — exit 0, trained baseline
-  0.6458 опубликован, submission валиден (пресеты не успели в 600с — на
-  платформе 10740с; тайминги lgbm-пресета в контейнере ≈ Windows).
+### Финальная валидация (итоговый ZIP SHA 03b18c7e6331b4531f53e188427cf7c6e05de9918c4f9ae1fec27d4389a69b24)
+- ZIP night-F (SHA e0c8e478…, без клиент-фикса): regression replay
+  **40.11469647960661** (бит-в-бит = phase3), classification replay s42
+  **0.6671310083835396** (бит-в-бит = night-D), полный pytest
+  **345 passed / 2 skipped / 106 subtests / 0 failed**, Docker
+  python:3.12-slim (все пины): regression 600с/4эксп exit 0 (лучший dev
+  36.7893, CSV валиден), classification 600с exit 0 (trained baseline
+  0.6458 опубликован, CSV валиден).
+- LIVE-Qwen replay night-F (реальные креды прокси): exit 0, RMSE 40.1147 —
+  та же публикация; выявлено: усечённый ответ обрывал поиск
+  (reason=llm_unavailable) → клиент-фикс (см. выше).
+- LIVE-Qwen replay итогового ZIP (03b18c7e…): exit 0, RMSE 40.1147,
+  **reason=experiment_limit** (поиск пережил усечение, 7 запросов, 7.58),
+  публикации идентичны. Офлайн-сертификаты итогового ZIP (replay обеих
+  задач бит-в-бит, pytest, Docker) — см. строку ниже по завершении
+  рекертификации.
 
 ### Ожидание по платформе (честное)
 - По сценарию ANALYSIS §8 (1 RMSE ≈ 113 raw): локально измеренное −3.15 RMSE ≈
   +357 raw; классификация ±0. Ожидание 2100-2450 при полном переносе; планка
   2760 (топ-10) локальными данными НЕ гарантируется — это максимум
   измеренного на данных с известной истиной.
-- Отправлять dist/alfa-automl-v17.zip (SHA e0c8e4784c44d7002692992f7636c83fe
-  094dc487e56d56e87ef9c7487ea5051; в dist только он и манифест).
+- Отправлять dist/alfa-automl-v17.zip (SHA 03b18c7e6331b4531f53e188427cf7c6e
+  05de9918c4f9ae1fec27d4389a69b24; в dist только он и манифест).
 - Дерево решений по оставшимся слотам — work/morning_report.md (сводка для
   владельца): ≥2450 — не жечь слоты вслепую; 2100-2450 — ожидаемый коридор;
   1900-2100 — альтернатива = v17-код + v2-флаг (replay 42.28, быстро
