@@ -112,3 +112,13 @@
 - Запущена финальная цепочка: replay регрессии → replay классификации s42 →
   полный pytest → два Docker-смоука (образ automl-pinned:night собран, все
   пины, 11.2 ГБ). Стейдж outputs/docker-check/v17-flat подготовлен.
+
+## ФИНАЛ 04:1x-04:2x
+- Финальная валидация v17 (night-F, SHA e0c8e478…a5051) ВСЯ ЗЕЛЁНАЯ:
+  regression replay 40.1147 (бит-в-бит), classification replay s42 0.66713
+  (бит-в-бит), полный pytest 345 passed/2 skipped/106 subtests/0 failed,
+  Docker python:3.12-slim (все пины) обе задачи exit 0 + валидные CSV.
+- dist финализирован: ТОЛЬКО alfa-automl-v17.zip + manifest (ночные
+  рабочие ZIP удалены). Отправлять именно его.
+- Ветка запушена (0a1552f). Запущен live-Qwen fidelity replay (1500с/12эксп)
+  как финальная страховка LLM-цикла — результат будет в этом файле ниже.
