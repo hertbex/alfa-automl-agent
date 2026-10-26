@@ -103,6 +103,49 @@ class TrainPublicationGuardTests(unittest.TestCase):
             self.assertIn("full-history champion refit", final["blend"]["reason"])
             self.assertTrue((root / "submission.csv").is_file())
 
+    def test_classification_never_calls_the_oof_blend(self):
+        from qwen_research import train as train_module
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rng = np.random.default_rng(7)
+            labels = []
+            rows = []
+            for index in range(150):
+                label = ("a", "b", "c")[index % 3]
+                labels.append(label)
+                rows.append({"sample_id": index, "x": rng.normal() + ord(label[0]) % 7,
+                             "target": label})
+            pd.DataFrame(rows).to_csv(root / "train.csv", index=False)
+            test = pd.DataFrame({"sample_id": range(500, 515),
+                                 "x": rng.normal(size=15)})
+            test.to_csv(root / "test.csv", index=False)
+            pd.DataFrame({"sample_id": test["sample_id"],
+                          "target": "a"}).to_csv(root / "sample_submission.csv",
+                                                 index=False)
+            (root / "task.md").write_text(
+                "# Classification\nMetric: Macro F1\nFiles `train.csv` "
+                "`test.csv` `sample_submission.csv`\n", encoding="utf-8")
+            with mock.patch.object(train_module, "blend_published_experiments",
+                                   wraps=train_module.blend_published_experiments) as spy:
+                code = train_module.main([
+                    "--data", str(root), "--target", "target",
+                    "--task-type", "classification", "--metric", "Macro F1",
+                    "--seconds", "240", "--max-experiments", "1",
+                    "--threads", "2", "--output", str(root / "runs"),
+                    "--task-description", str(root / "task.md"),
+                    "--published-output", str(root / "submission.csv"),
+                    "--skip-audit"])
+            self.assertEqual(code, 0)
+            self.assertEqual(spy.call_count, 0)
+            results = list((root / "runs").glob("classification-*/result.json"))
+            self.assertEqual(len(results), 1)
+            final = json.loads(results[0].read_text(encoding="utf-8"))
+            self.assertEqual(final["blend"]["status"], "single_model_kept")
+            self.assertIn("champion refit", final["blend"]["reason"])
+            published = pd.read_csv(root / "submission.csv", dtype=str)
+            self.assertEqual(len(published), 15)
+            self.assertTrue(set(published["target"]) <= {"a", "b", "c"})
+
 
 if __name__ == "__main__":
     unittest.main()

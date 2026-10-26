@@ -290,22 +290,29 @@ def main(argv=None):
                 print("FORECAST BLEND skipped:", blend["reason"], flush=True)
         else:
             blend = {"status": "skipped", "reason": "no trained champion"}
-    legacy_forecast_publication = (not config.get("panel_research_v2")
-                                   and bool(config.get("forecast_structure"))
-                                   and args.task_type == "regression")
-    if legacy_forecast_publication:
-        # Forecast-structured regression (time factor with every test period
-        # strictly later than train, detected target-free): the OOF blend
-        # averages test predictions of fold models that each saw only a random
-        # 80% of the mixed train periods, and its selection on those random
-        # OOF rows cannot see the temporal shift. The published champion is
-        # instead its full-train refit forecast (candidate.csv), which uses the
-        # complete history. Measured on the period-5 replay of the official
-        # regression data: champion refit 40.11 RMSE vs published blend 43.27
-        # and a v8-style champions blend 42.60 (work/night-replay, 26.10).
+    publish_champion_refit = ((not config.get("panel_research_v2")
+                               and bool(config.get("forecast_structure"))
+                               and args.task_type == "regression")
+                              or args.task_type == "classification")
+    if publish_champion_refit:
+        # Full-train champion refit instead of the OOF fold-average blend.
+        # The blend averages test predictions of fold models that each saw
+        # only 80% of the training rows, and its selection on the same random
+        # OOF rows cannot see what a full-data refit gains. Measured on
+        # replay protocols with known truth (26.10, work/night-replay):
+        #   regression, forecast period-5: champion refit 40.11 RMSE vs
+        #     published blend 43.27 and v8-style champions blend 42.60;
+        #   classification, stratified 80/20 seed 42: champion refit Macro F1
+        #     0.67370 (0.66888 in the baseline-curriculum run) vs published
+        #     blend 0.66713 (0.66842); the blend also dropped the champion
+        #     itself through the correlation filter.
+        # The OOF blend stays for regression without forecast structure,
+        # where no replay evidence exists either way.
         blend = {"status": "single_model_kept",
-                 "reason": "forecast-structured regression publishes the full-history champion refit"}
-    if not config.get("panel_research_v2") and not legacy_forecast_publication \
+                 "reason": ("forecast-structured regression publishes the full-history champion refit"
+                            if args.task_type == "regression" else
+                            "classification publishes the calibrated full-train champion refit")}
+    if not config.get("panel_research_v2") and not publish_champion_refit \
             and summary.best_result is not None and args.seconds - (time.monotonic() - started) > 30:
         try:
             # The reserved baseline (e000) is a cheap reference point, not a
